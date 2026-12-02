@@ -142,6 +142,7 @@ def main(arg_list: list[str] | None = None):
         required_variables=required_variables,
         release_cache=config.release_cache,
         num_members_in_parallel=num_members_in_parallel,
+        leadtimes_per_write=config.get("leadtimes_per_write"),
     )
 
     callbacks = [writer]

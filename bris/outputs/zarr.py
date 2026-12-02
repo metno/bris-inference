@@ -157,6 +157,9 @@ class Zarr(Output):
 
         # Accumulated variables at the end of the last block written, per store and member
         self._accumulated: dict[tuple[int, int], dict[str, np.ndarray]] = {}
+        # The lead times at the end of the last block that did not fill a chunk, per store
+        # and member: they are written with the next block
+        self._held: dict[tuple[int, int], np.ndarray] = {}
         # The stores that this process has written to
         self._written: set[str] = set()
 
@@ -239,18 +242,22 @@ class Zarr(Output):
         ]
 
     def _add_forecast(
-        self, times: list, ensemble_member: int, pred: np.ndarray
+        self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
     ) -> None:
-        self.write_block(times, ensemble_member, pred)
+        self.write_block(
+            self.forecast_times(times, start), ensemble_member, pred, start
+        )
 
     def write_block(
         self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
     ) -> None:
         """Write a block of consecutive lead times of one ensemble member to the store
 
-        The blocks of a member must be written in order, each by one call. The store is
-        converted (if asked for) when a single-member forecast is complete; with several
-        members, on finalize.
+        The blocks of a member must be written in order, each by one call. Only whole chunks
+        are written: the lead times at the end of a block that do not fill a chunk are held
+        back and written with the next block, so that a chunk in the store is always complete.
+        The store is converted (if asked for) when a single-member forecast is complete; with
+        several members, on finalize.
 
         Args:
             times: All the times of the forecast (np.datetime64), also outside this block
@@ -265,7 +272,20 @@ class Zarr(Output):
         if start == 0:
             self._ensure_store(path, frt, times, ensemble_member)
             self._accumulated[key] = {}
+            self._held.pop(key, None)
             self._written.add(path)
+        held = self._held.pop(key, None)
+        if held is not None:
+            pred = np.concatenate([held, pred])
+            start -= len(held)
+        last = start + len(pred) >= len(times)
+        if not last:
+            num_held = (start + len(pred)) % self._time_chunk()
+            if num_held > 0:
+                self._held[key] = pred[len(pred) - num_held :].copy()
+                pred = pred[: len(pred) - num_held]
+            if len(pred) == 0:
+                return
         root = zarr.open_group(path, mode="r+")
         ensemble = self.pm.num_members > 1
         accumulated = self._accumulated[key]
@@ -290,7 +310,7 @@ class Zarr(Output):
             # list: raise what a thread raised
             list(pool.map(write, self.layout.extract_variables))
 
-        if start + len(pred) >= len(times):
+        if last:
             del self._accumulated[key]
             if not ensemble and self.has_targets:
                 # Nothing more will be written to the store

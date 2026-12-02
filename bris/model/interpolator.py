@@ -184,8 +184,7 @@ class Interpolator(BasePredictor):
         n_boundary = len(self.interpolator.input_steps)
 
         state = builder.build_state(batch, self.forecaster.input_times(time))
-        # (valid time, {dataset: output}) per lead time
-        outputs = [(time, {ds: builder.initial_output(state, -1)})]
+        initial = builder.initial_output(state, -1)
 
         # Forecaster states in physical units: the boundary values of the interpolator
         x_physical = builder.to_model_order(state)
@@ -195,6 +194,8 @@ class Interpolator(BasePredictor):
         )
         self.update_static_forcings(time, state)
         x = builder.to_model_order(state)
+        yield time, {ds: initial}
+        del initial
 
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             for forecast_step in range(self.forecast_length - 1):
@@ -214,23 +215,20 @@ class Interpolator(BasePredictor):
                     # The interpolator's output at the left boundary is always dropped (the
                     # state is already written), the one at the right boundary when the
                     # forecaster provides it
-                    outputs += [
-                        (output_time, {ds: output})
-                        for output_time, output in self.interpolator.predict_from_states(
-                            self.ds_name_interp,
-                            x_physical[:, -n_boundary:],
-                            time,
-                            model_comm_group=self.model_comm_group,
-                        )
-                        if output_time != time
-                        and (self.reforecast_last or output_time != next_time)
-                    ]
+                    for output_time, output in self.interpolator.predict_from_states(
+                        self.ds_name_interp,
+                        x_physical[:, -n_boundary:],
+                        time,
+                        model_comm_group=self.model_comm_group,
+                    ):
+                        if output_time != time and (
+                            self.reforecast_last or output_time != next_time
+                        ):
+                            yield output_time, {ds: output}
                 if not (interpolated and self.reforecast_last):
-                    outputs.append((next_time, {ds: builder.output(y_physical)}))
+                    yield next_time, {ds: builder.output(y_physical)}
                 time = next_time
 
                 if self.release_cache:
                     del y_pred, y_physical
                     torch.cuda.empty_cache()
-
-        return outputs

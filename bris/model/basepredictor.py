@@ -2,6 +2,7 @@ import logging
 import math
 import os
 from abc import abstractmethod
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -11,12 +12,13 @@ from torch.distributed.distributed_c10d import ProcessGroup
 
 from ..checkpoint import Checkpoint
 from ..utils import check_anemoi_training
+from ..writer import CustomWriter
 
 LOGGER = logging.getLogger(__name__)
 
-# What a predictor's forecast returns: (valid time, {dataset name: output}) per lead time, in
+# What a predictor's forecast yields: (valid time, {dataset name: output}) per lead time, in
 # order, each output of shape (batch, points, variables) as InputBuilder.output.
-ForecastOutputs = list[tuple[np.datetime64, dict[str, torch.Tensor]]]
+ForecastOutputs = Iterator[tuple[np.datetime64, dict[str, torch.Tensor]]]
 
 
 class BasePredictor(pl.LightningModule):
@@ -25,8 +27,8 @@ class BasePredictor(pl.LightningModule):
 
     Holds the communication groups (set by the DDP strategy) and what every predictor shares:
     predict_step (the Lightning entry point: unpacks the batch, runs ``forecast`` and builds the
-    prediction dict that the writer consumes) and the ensemble member bookkeeping. Subclasses
-    implement ``forecast``, which returns ForecastOutputs.
+    prediction dicts that the writer consumes) and the ensemble member bookkeeping. Subclasses
+    implement ``forecast``, a generator of ForecastOutputs.
 
     Methods
     -------
@@ -37,10 +39,15 @@ class BasePredictor(pl.LightningModule):
 
     fcstep: The forecast step passed to the model.
 
-    forecast (abstract): The forecast of one batch, as ForecastOutputs.
+    forecast (abstract): The forecast of one batch, one lead time at a time.
 
-    predict_step: Run ``forecast`` on a batch and return the prediction dict.
+    predict_step: Run ``forecast`` on a batch; write it in blocks of lead times, or return it whole.
+
+    write_block: Hand a block of a forecast to the writer while the forecast is running.
     """
+
+    # The number of lead times in a block (see __init__); None: the forecast is one block
+    leadtimes_per_write: int | None = None
 
     def __init__(
         self,
@@ -50,6 +57,7 @@ class BasePredictor(pl.LightningModule):
         num_members_in_parallel: int,
         release_cache: bool = False,
         fcstep_const: bool = False,
+        leadtimes_per_write: int | None = None,
         **kwargs: Any,
     ):
         """
@@ -69,9 +77,18 @@ class BasePredictor(pl.LightningModule):
             fcstep_const
                 For inference on non-rollout trained ensemble models. Keep fcstep constant at 0 as in training
                 if True.
+            leadtimes_per_write
+                Write the forecast in blocks of this many lead times while it is running, so that
+                no more than a block is held in memory. Default: the whole forecast is written
+                when it is complete.
         """
 
         super().__init__(*args, **kwargs)
+        if leadtimes_per_write is not None and leadtimes_per_write < 1:
+            raise ValueError(
+                f"leadtimes_per_write must be at least 1, got {leadtimes_per_write}"
+            )
+        self.leadtimes_per_write = leadtimes_per_write
         self.num_members_in_parallel = num_members_in_parallel
         self.release_cache = release_cache
         self.fcstep_const = fcstep_const
@@ -184,14 +201,15 @@ class BasePredictor(pl.LightningModule):
         self, batch: dict[str, torch.Tensor], time: np.datetime64
     ) -> ForecastOutputs:
         """
-        The forecast of one batch.
+        The forecast of one batch, one lead time at a time (a generator): a lead time that has
+        been yielded can then be written and released before the next one is computed.
 
         Args:
             batch (dict): Input states per dataset, shape (batch, time, ensemble, points, variables).
             time (np.datetime64): Time of the last input state (the start of the forecast).
-        Returns:
-            ForecastOutputs: (valid time, {dataset name: output}) per lead time, in order; each
-                output of shape (batch, points, variables) as InputBuilder.output.
+        Yields:
+            (valid time, {dataset name: output}) per lead time, in order; each output of shape
+            (batch, points, variables) as InputBuilder.output.
         """
 
     @torch.inference_mode
@@ -199,23 +217,52 @@ class BasePredictor(pl.LightningModule):
         """
         Perform a prediction step: run ``forecast`` on the batch and build its prediction dict.
 
+        With ``leadtimes_per_write`` the forecast is cut into blocks of that many lead times.
+        Each block is handed to the writer as soon as the forecast has moved past it
+        (``write_block``); the last block is returned, and written by Lightning like a whole
+        forecast.
+
         Args:
             batch (tuple): (input states per dataset, time stamps) from the dataloader.
             batch_idx (int): Index of the batch.
         Returns:
-            dict: The predictions, times, group rank and ensemble member, as the writer expects.
+            dict: The predictions (of the last block), times, group rank and ensemble member, as
+                the writer expects.
         """
         batch = self.allgather_batch(batch)
         batch, time_stamp = batch
         time = np.datetime64(time_stamp[0])
-        return self._prediction(self.forecast(batch, time))
 
-    def _prediction(self, outputs: ForecastOutputs) -> dict:
+        block: list = []
+        start = 0
+        for output in self.forecast(batch, time):
+            if len(block) == self.leadtimes_per_write:
+                # Not the last block, since a lead time follows it
+                self.write_block(self._prediction(block, start))
+                start += len(block)
+                block = []
+            block.append(output)
+        return self._prediction(block, start)
+
+    def write_block(self, prediction: dict) -> None:
         """
-        The return value of predict_step, as the writer expects it.
+        Hand a block of a forecast to the writer while the forecast is running.
 
         Args:
-            outputs (ForecastOutputs): The forecast, see ``forecast``.
+            prediction (dict): As ``predict_step`` returns it.
+        """
+        for callback in self.trainer.callbacks:
+            if isinstance(callback, CustomWriter):
+                callback.write(prediction)
+
+    def _prediction(self, outputs: list, start: int = 0) -> dict:
+        """
+        A block of consecutive lead times of a forecast, as the writer expects it.
+
+        Args:
+            outputs (list): The (valid time, {dataset name: output}) of the lead times in the
+                block, see ``forecast``.
+            start (int): Index of the first of them in the lead times of the forecast.
         """
         times = [time for time, _ in outputs]
         dataset_names = list(outputs[0][1].keys())
@@ -225,12 +272,15 @@ class BasePredictor(pl.LightningModule):
             .numpy()
             for ds in dataset_names
         }
-        init_time = times[0]
-        self._update_batch_info(init_time)
+        if start == 0:
+            # A new forecast
+            self._init_time = times[0]
+            self._update_batch_info(self._init_time)
         return {
             "pred": pred,
             "times": times,
+            "start": start,
             "group_rank": self.model_comm_group_rank,
             "ensemble_member": self.member_id
-            + self.num_members_in_parallel * (self.batch_info[init_time] - 1),
+            + self.num_members_in_parallel * (self.batch_info[self._init_time] - 1),
         }

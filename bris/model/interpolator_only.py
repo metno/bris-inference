@@ -189,8 +189,7 @@ class InterpolatorOnly(BasePredictor):
             )
 
         self.builder.set_static_forcings_from_dataset(self.forcing_dataset, time)
-        # (valid time, {dataset: output}) per lead time
-        outputs = [(time, {ds: self.boundary_output(states[:, 0])})]
+        yield time, {ds: self.boundary_output(states[:, 0])}
 
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             for interval in range(self.interpolation_length):
@@ -198,25 +197,20 @@ class InterpolatorOnly(BasePredictor):
                 right_boundary_time = boundary_time + self.boundary_timestep
                 # The interpolator's output at the left boundary is always dropped (the state
                 # is already written), the one at the right boundary when the dataset provides it
-                outputs += [
-                    (output_time, {ds: output})
-                    for output_time, output in self.interpolator.predict_from_states(
-                        ds,
-                        states[:, interval : interval + n_boundary],
-                        boundary_time,
-                        model_comm_group=self.model_comm_group,
-                    )
-                    if output_time != boundary_time
-                    and (self.reforecast_last or output_time != right_boundary_time)
-                ]
+                for output_time, output in self.interpolator.predict_from_states(
+                    ds,
+                    states[:, interval : interval + n_boundary],
+                    boundary_time,
+                    model_comm_group=self.model_comm_group,
+                ):
+                    if output_time != boundary_time and (
+                        self.reforecast_last or output_time != right_boundary_time
+                    ):
+                        yield output_time, {ds: output}
                 if not self.reforecast_last:
-                    outputs.append(
-                        (
-                            right_boundary_time,
-                            {ds: self.boundary_output(states[:, interval + 1])},
-                        )
+                    yield (
+                        right_boundary_time,
+                        {ds: self.boundary_output(states[:, interval + 1])},
                     )
                 if self.release_cache:
                     torch.cuda.empty_cache()
-
-        return outputs

@@ -300,6 +300,128 @@ def test_blocks(tmp_path):
     assert_same(a, b)
 
 
+def chunk_files(store, name):
+    """The chunks of a variable that are in the store"""
+    return sorted(
+        f for f in os.listdir(os.path.join(store, name)) if not f.startswith(".")
+    )
+
+
+@pytest.mark.parametrize("time_chunk", [1, 2, 3, 7])
+@pytest.mark.parametrize("per_write", [1, 2, 3, 4])
+def test_forecast_added_in_blocks(tmp_path, time_chunk, per_write):
+    """A forecast added in blocks of lead times, as when it is written while it is running,
+    gives the same store as one added whole, whatever the blocks are to the chunks. Only whole
+    chunks are written: what does not fill one waits for the next block."""
+    pm = get_pm(num_members=2, num_leadtimes=7)
+    pred = get_pred(pm)
+    times = get_times(pm)
+    kwargs = {
+        "variables": ["2t", "tp", "10u", "10v"],
+        "accumulated_variables": ["tp"],
+        "extra_variables": ["ws"],
+        "domain_name": "meps",
+        "chunks": {"time": time_chunk},
+    }
+
+    whole = Zarr(pm, "", str(tmp_path / "whole.zarr"), **kwargs)
+    add_members(whole, pm, pred)
+    blocks = Zarr(pm, "", str(tmp_path / "blocks.zarr"), **kwargs)
+    for start in range(0, 7, per_write):
+        end = min(start + per_write, 7)
+        for member in range(pm.num_members):
+            blocks.add_forecast(
+                times[start:end], member, pred[start:end, ..., member], start
+            )
+        # The chunks that the lead times so far fill, and at the end the last one
+        num_chunks = -(-end // time_chunk) if end == 7 else end // time_chunk
+        files = chunk_files(tmp_path / "blocks.zarr", "air_temperature_2m")
+        assert files == sorted(
+            f"{chunk}.0.{member}.0.0"
+            for chunk in range(num_chunks)
+            for member in range(pm.num_members)
+        )
+    assert blocks._held == {} and blocks._accumulated == {}
+
+    assert_same(open_zarr(tmp_path / "whole.zarr"), open_zarr(tmp_path / "blocks.zarr"))
+    for name in ["air_temperature_2m", "precipitation_amount_acc", "wind_speed_10m"]:
+        a = zarr.open_group(str(tmp_path / "whole.zarr"), "r")[name]
+        b = zarr.open_group(str(tmp_path / "blocks.zarr"), "r")[name]
+        assert a.chunks == b.chunks
+        assert chunk_files(tmp_path / "whole.zarr", name) == chunk_files(
+            tmp_path / "blocks.zarr", name
+        )
+
+
+def test_blocks_that_are_not_a_forecast(tmp_path):
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    output = Zarr(pm, "", str(tmp_path / "test.zarr"))
+    with pytest.raises(ValueError, match="not the lead times 2 to 3"):
+        # The times of lead times 2 and 4
+        output.add_forecast(times[[2, 4]], 0, pred[2:4], 2)
+    with pytest.raises(AssertionError):
+        output.add_forecast(times[5:], 0, pred[4:], 5)
+
+
+@pytest.mark.parametrize("output_type", ["netcdf", "zarr"])
+def test_forecast_cut_short(tmp_path, caplog, output_type):
+    """A forecast written in blocks that stops before its end (a killed run) leaves a store
+    with whole chunks only: it is seen to be incomplete, so it is kept when it is converted"""
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    netcdf = str(tmp_path / "%Y%m%dT%HZ.nc")
+    if output_type == "netcdf":
+        output = Netcdf(pm, str(tmp_path / "work"), netcdf, variables=["2t"])
+    else:
+        output = Zarr(
+            pm,
+            "",
+            str(tmp_path / "%Y%m%dT%HZ.zarr"),
+            variables=["2t"],
+            chunks={"time": 2},
+            convert=[{"netcdf": {"filename_pattern": netcdf}}],
+            remove_after_convert=True,
+        )
+    output.add_forecast(times[:3], 0, pred[:3], 0)
+    output.add_forecast(times[3:5], 0, pred[3:5], 3)
+    assert not os.path.exists(tmp_path / "20230101T06Z.nc")
+
+    (path,) = output.get_stores()
+    store = bris.convert.Store(path)
+    # 5 of 7 lead times: 5 of 7 chunks of one lead time, 2 of 4 chunks of two
+    written = (5, 7) if output_type == "netcdf" else (2, 4)
+    assert store.chunks_written("air_temperature_2m") == {(0,): written}
+    assert store.missing() == ([], ["air_temperature_2m"])
+
+    with caplog.at_level(logging.WARNING, logger="bris"):
+        bris.convert.convert(path)
+    assert "incomplete data for ['air_temperature_2m']" in caplog.text
+    assert os.path.isdir(path)
+    ds = open_netcdf(tmp_path / "20230101T06Z.nc")
+    values = ds["air_temperature_2m"].values[:, 0]
+    num_written = written[0] * (1 if output_type == "netcdf" else 2)
+    expected = pred[:, :, pm.variables.index("2t")].reshape(7, 3, 4)
+    assert np.array_equal(values[:num_written], expected[:num_written])
+    assert np.all(np.isnan(values[num_written:]))
+
+
+def test_single_member_converted_after_last_block(tmp_path):
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    kwargs = {"variables": ["2t", "tp"], "accumulated_variables": ["tp"]}
+    whole = Netcdf(pm, str(tmp_path / "w"), str(tmp_path / "whole.nc"), **kwargs)
+    whole.add_forecast(times, 0, pred)
+    blocks = Netcdf(pm, str(tmp_path / "b"), str(tmp_path / "blocks.nc"), **kwargs)
+    for start in [0, 3, 6]:
+        assert not os.path.exists(tmp_path / "blocks.nc")
+        blocks.add_forecast(times[start : start + 3], 0, pred[start : start + 3], start)
+    assert_same(open_netcdf(tmp_path / "whole.nc"), open_netcdf(tmp_path / "blocks.nc"))
+
+
 def _write_member(path, member, num_members, barrier):
     os.environ["BRIS_RUN_ID"] = "test_processes"
     pm = get_pm(num_members)

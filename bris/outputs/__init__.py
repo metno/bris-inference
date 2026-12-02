@@ -113,13 +113,19 @@ class Output:
         self.pm = predict_metadata
         self.extra_variables = extra_variables
 
-    def add_forecast(self, times: list, ensemble_member: int, pred: np.ndarray):
+    def add_forecast(
+        self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
+    ):
         """Registers a forecast from a single ensemble member in the output
 
+        A forecast can be added in several calls, each with a block of consecutive lead times:
+        the blocks of a member must be added in order.
+
         Args:
-            times: List of np.datetime64 objects
+            times: List of np.datetime64 objects, the times of the lead times in pred
             ensemble_member: Which ensemble member is this?
             pred: 3D numpy array with dimensions (leadtime, location, variable)
+            start: Index of the first lead time in pred, in the lead times of the forecast
         """
 
         # Append extra variables to prediction
@@ -145,7 +151,8 @@ class Output:
             f"outputs.add_forecast Calculate extra variables {self.extra_variables} in {time.perf_counter() - t0:.1f}s"
         )
 
-        assert pred.shape[0] == self.pm.num_leadtimes
+        assert start >= 0
+        assert start + pred.shape[0] <= self.pm.num_leadtimes
         assert pred.shape[1] == len(self.pm.lats)
         assert pred.shape[2] == len(self.pm.variables), (
             pred.shape[2],
@@ -155,14 +162,36 @@ class Output:
         assert ensemble_member < self.pm.num_members
 
         t1 = time.perf_counter()
-        self._add_forecast(times, ensemble_member, pred)
+        self._add_forecast(times, ensemble_member, pred, start)
         LOGGER.debug(
             f"outputs.add_forecast called _add_forecast in {time.perf_counter() - t1:.1f}s"
         )
 
+    def forecast_times(self, times: list, start: int = 0) -> list[np.datetime64]:
+        """The times of all the lead times of a forecast, given a block of them
+
+        Args:
+            times: The times of consecutive lead times of the forecast
+            start: Index of the first of them in the lead times of the forecast
+        """
+        leadtimes = np.round(np.asarray(self.pm.leadtimes, dtype=float)).astype(
+            "timedelta64[s]"
+        )
+        forecast_times = times[0] - leadtimes[start] + leadtimes
+        block = forecast_times[start : start + len(times)]
+        if not np.array_equal(np.asarray(times, dtype=block.dtype), block):
+            raise ValueError(
+                f"The times {times[0]} to {times[-1]} are not the lead times {start} to "
+                f"{start + len(times) - 1} of a forecast, which are {block[0]} to {block[-1]}"
+            )
+        return list(forecast_times)
+
     @abstractmethod
-    def _add_forecast(self, times: list, ensemble_member: int, pred: np.ndarray):
-        """Subclasses should implement this"""
+    def _add_forecast(
+        self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
+    ):
+        """Subclasses should implement this: see add_forecast, which has added the extra
+        variables to pred"""
         raise NotImplementedError()
 
     def finalize(self):
