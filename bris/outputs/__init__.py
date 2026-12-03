@@ -114,7 +114,12 @@ class Output:
         self.extra_variables = extra_variables
 
     def add_forecast(
-        self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
+        self,
+        times: list,
+        ensemble_member: int,
+        pred: np.ndarray,
+        start: int = 0,
+        last: bool = True,
     ):
         """Registers a forecast from a single ensemble member in the output
 
@@ -126,6 +131,7 @@ class Output:
             ensemble_member: Which ensemble member is this?
             pred: 3D numpy array with dimensions (leadtime, location, variable)
             start: Index of the first lead time in pred, in the lead times of the forecast
+            last: Whether the forecast ends with this block: it must then be complete
         """
 
         # Append extra variables to prediction
@@ -153,6 +159,11 @@ class Output:
 
         assert start >= 0
         assert start + pred.shape[0] <= self.pm.num_leadtimes
+        if last and start + pred.shape[0] < self.pm.num_leadtimes:
+            raise ValueError(
+                f"The forecast ends after {start + pred.shape[0]} lead times, but the "
+                f"output has {self.pm.num_leadtimes}"
+            )
         assert pred.shape[1] == len(self.pm.lats)
         assert pred.shape[2] == len(self.pm.variables), (
             pred.shape[2],

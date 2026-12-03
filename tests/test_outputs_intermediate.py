@@ -76,7 +76,11 @@ def test_blocks():
         for start, end in [(0, 1), (1, 3), (3, 4)]:
             for member in range(pm.num_members):
                 i.add_forecast(
-                    times[start:end], member, pred[start:end, ..., member], start
+                    times[start:end],
+                    member,
+                    pred[start:end, ..., member],
+                    start,
+                    last=end == 4,
                 )
             saved = i.get_forecast(frt)
             assert np.array_equal(saved[:end], pred[:end])

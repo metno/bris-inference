@@ -63,6 +63,7 @@ def test_predict_step_wraps_forecast():
     )
     assert out["group_rank"] == 0
     assert out["start"] == 0
+    assert out["last"]
 
     # ensemble members run in sequence are numbered per initialisation time
     assert out["ensemble_member"] == 0
@@ -94,6 +95,7 @@ def test_predict_step_writes_blocks():
     ]
     blocks = predictor.written + [last]
     assert [block["start"] for block in blocks] == [0, 2, 4]
+    assert [block["last"] for block in blocks] == [False, False, True]
     time = np.datetime64("2022-01-01T06")
     times = [time + step * np.timedelta64(6, "h") for step in range(5)]
     assert [block["times"] for block in blocks] == [times[:2], times[2:4], times[4:]]

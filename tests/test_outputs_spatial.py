@@ -185,7 +185,11 @@ def test_forecast_added_in_blocks():
             for start, end in blocks:
                 for member in range(num_members):
                     output.add_forecast(
-                        times[start:end], member, pred[start:end, ..., member], start
+                        times[start:end],
+                        member,
+                        pred[start:end, ..., member],
+                        start,
+                        last=end == 4,
                     )
             output.finalize()
             with xr.open_dataset(filename) as file:

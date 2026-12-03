@@ -12,6 +12,7 @@ import bris.convert
 import bris.outputs.zarr
 from bris import outputs, zarrstore
 from bris.outputs.grib import Grib
+from bris.outputs.intermediate import Intermediate
 from bris.outputs.netcdf import Netcdf
 from bris.outputs.zarr import Zarr
 from bris.predict_metadata import PredictMetadata
@@ -331,7 +332,11 @@ def test_forecast_added_in_blocks(tmp_path, time_chunk, per_write):
         end = min(start + per_write, 7)
         for member in range(pm.num_members):
             blocks.add_forecast(
-                times[start:end], member, pred[start:end, ..., member], start
+                times[start:end],
+                member,
+                pred[start:end, ..., member],
+                start,
+                last=end == 7,
             )
         # The chunks that the lead times so far fill, and at the end the last one
         num_chunks = -(-end // time_chunk) if end == 7 else end // time_chunk
@@ -360,7 +365,7 @@ def test_blocks_that_are_not_a_forecast(tmp_path):
     output = Zarr(pm, "", str(tmp_path / "test.zarr"))
     with pytest.raises(ValueError, match="not the lead times 2 to 3"):
         # The times of lead times 2 and 4
-        output.add_forecast(times[[2, 4]], 0, pred[2:4], 2)
+        output.add_forecast(times[[2, 4]], 0, pred[2:4], 2, last=False)
     with pytest.raises(AssertionError):
         output.add_forecast(times[5:], 0, pred[4:], 5)
 
@@ -385,8 +390,8 @@ def test_forecast_cut_short(tmp_path, caplog, output_type):
             convert=[{"netcdf": {"filename_pattern": netcdf}}],
             remove_after_convert=True,
         )
-    output.add_forecast(times[:3], 0, pred[:3], 0)
-    output.add_forecast(times[3:5], 0, pred[3:5], 3)
+    output.add_forecast(times[:3], 0, pred[:3], 0, last=False)
+    output.add_forecast(times[3:5], 0, pred[3:5], 3, last=False)
     assert not os.path.exists(tmp_path / "20230101T06Z.nc")
 
     (path,) = output.get_stores()
@@ -418,8 +423,49 @@ def test_single_member_converted_after_last_block(tmp_path):
     blocks = Netcdf(pm, str(tmp_path / "b"), str(tmp_path / "blocks.nc"), **kwargs)
     for start in [0, 3, 6]:
         assert not os.path.exists(tmp_path / "blocks.nc")
-        blocks.add_forecast(times[start : start + 3], 0, pred[start : start + 3], start)
+        blocks.add_forecast(
+            times[start : start + 3], 0, pred[start : start + 3], start, last=start == 6
+        )
     assert_same(open_netcdf(tmp_path / "whole.nc"), open_netcdf(tmp_path / "blocks.nc"))
+
+
+@pytest.mark.parametrize("output_type", ["netcdf", "zarr", "intermediate"])
+def test_forecast_that_ends_early(tmp_path, output_type):
+    """A forecast whose last block does not reach the last lead time is refused: the
+    predictor made fewer lead times than the outputs were set up for"""
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    if output_type == "netcdf":
+        output = Netcdf(pm, str(tmp_path / "work"), str(tmp_path / "test.nc"))
+    elif output_type == "zarr":
+        output = Zarr(pm, "", str(tmp_path / "test.zarr"))
+    else:
+        output = Intermediate(pm, str(tmp_path / "work"))
+    with pytest.raises(
+        ValueError, match="ends after 5 lead times, but the output has 7"
+    ):
+        output.add_forecast(times[:5], 0, pred[:5])
+    output.add_forecast(times[:3], 0, pred[:3], last=False)
+    with pytest.raises(
+        ValueError, match="ends after 5 lead times, but the output has 7"
+    ):
+        output.add_forecast(times[3:5], 0, pred[3:5], 3)
+
+
+def test_finalize_with_an_unfinished_forecast(tmp_path):
+    """Blocks that stop before the end of the forecast and are never said to be the last:
+    finalize does not pass over the lead times that were not written"""
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    output = Netcdf(pm, str(tmp_path / "work"), str(tmp_path / "test.nc"))
+    output.add_forecast(times[:3], 0, pred[:3], last=False)
+    output.add_forecast(times[3:5], 0, pred[3:5], 3, last=False)
+    with pytest.raises(RuntimeError, match="2023-01-01T06:00:00 member 0"):
+        output.finalize()
+    assert not os.path.exists(tmp_path / "test.nc")
+    assert len(output.get_stores()) == 1
 
 
 def _write_member(path, member, num_members, barrier):

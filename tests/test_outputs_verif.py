@@ -142,6 +142,7 @@ def test_forecast_added_in_blocks():
                             member,
                             pred[start:end, ..., member],
                             start,
+                            last=end == 4,
                         )
                 output.finalize()
                 with xr.open_dataset(os.path.join(temp_dir, f"{name}.nc")) as file:

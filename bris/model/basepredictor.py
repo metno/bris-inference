@@ -238,7 +238,7 @@ class BasePredictor(pl.LightningModule):
         for output in self.forecast(batch, time):
             if len(block) == self.leadtimes_per_write:
                 # Not the last block, since a lead time follows it
-                self.write_block(self._prediction(block, start))
+                self.write_block(self._prediction(block, start, last=False))
                 start += len(block)
                 block = []
             block.append(output)
@@ -255,7 +255,7 @@ class BasePredictor(pl.LightningModule):
             if isinstance(callback, CustomWriter):
                 callback.write(prediction)
 
-    def _prediction(self, outputs: list, start: int = 0) -> dict:
+    def _prediction(self, outputs: list, start: int = 0, last: bool = True) -> dict:
         """
         A block of consecutive lead times of a forecast, as the writer expects it.
 
@@ -263,6 +263,7 @@ class BasePredictor(pl.LightningModule):
             outputs (list): The (valid time, {dataset name: output}) of the lead times in the
                 block, see ``forecast``.
             start (int): Index of the first of them in the lead times of the forecast.
+            last (bool): Whether the forecast ends with this block.
         """
         times = [time for time, _ in outputs]
         dataset_names = list(outputs[0][1].keys())
@@ -280,6 +281,7 @@ class BasePredictor(pl.LightningModule):
             "pred": pred,
             "times": times,
             "start": start,
+            "last": last,
             "group_rank": self.model_comm_group_rank,
             "ensemble_member": self.member_id
             + self.num_members_in_parallel * (self.batch_info[self._init_time] - 1),

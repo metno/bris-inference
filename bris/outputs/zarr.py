@@ -436,6 +436,16 @@ class Zarr(Output):
         utils.LOGGER.debug(
             f"{type(self).__name__}.finalize: {pytime.perf_counter() - t0:.1f}s"
         )
+        if self._accumulated:
+            # add_forecast refuses a forecast that ends early: these blocks came another way
+            unfinished = [
+                f"{utils.unixtime_to_datetime(frt)} member {member}"
+                for frt, member in sorted(self._accumulated)
+            ]
+            raise RuntimeError(
+                f"{type(self).__name__}: not all lead times were written of the forecasts "
+                f"{unfinished}. Their stores are incomplete and were kept."
+            )
 
     def _cleanup(self) -> None:
         """Nothing to clean up: the stores are the output"""

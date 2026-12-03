@@ -203,7 +203,10 @@ class Verif(Output):
             from_units = anemoi_units
             bris.units.convert(interpolated_pred, from_units, to_units, inplace=True)
 
-        self.intermediate.add_forecast(times, ensemble_member, interpolated_pred, start)
+        # last: add_forecast has checked the block against the end of the forecast
+        self.intermediate.add_forecast(
+            times, ensemble_member, interpolated_pred, start, last=False
+        )
 
     @property
     def _is_gridded_input(self) -> bool:

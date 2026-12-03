@@ -14,12 +14,14 @@ class DummyOutput:
         print("DummyOutput init")
         self.calls = calls
         self.starts = []
+        self.last = []
 
-    def add_forecast(self, times, ensemble_member, pred, start=0):
+    def add_forecast(self, times, ensemble_member, pred, start=0, last=True):
         print("DummyOutput add_forecast")
         time.sleep(0.01)
         self.calls.put((times, ensemble_member, pred.copy()))
         self.starts.append(start)
+        self.last.append(last)
 
 
 @pytest.fixture
@@ -96,7 +98,12 @@ def test_custom_writer_blocks(prediction, background):
     process_list = [] if background else None
     writer = CustomWriter(output_dict, process_list)
     for start in [0, 3, 6]:
-        block = dict(prediction, start=start, pred={"data": np.full((1, 2, 3), start)})
+        block = dict(
+            prediction,
+            start=start,
+            last=start == 6,
+            pred={"data": np.full((1, 2, 3), start)},
+        )
         if start < 6:
             writer.write(block)
         else:
@@ -104,6 +111,7 @@ def test_custom_writer_blocks(prediction, background):
             writer.write_on_batch_end(None, None, block, None, None, 0, 0)
     writer.on_predict_end(None, None)
     assert output.starts == [0, 3, 6]
+    assert output.last == [False, False, True]
     assert [calls.get()[2][0, 0] for _ in range(3)] == [0, 3, 6]
 
 
