@@ -45,7 +45,7 @@ hardware:
 # This option releases unused cached/memory used by torch
 release_cache: False
 
-# Write a forecast every this many lead times while it is running, for long forecasts (default: when it is complete)
+# Write a forecast every this many lead times while it is running, for long forecasts: a multiple of chunks.time of the zarr outputs (default: when it is complete)
 # leadtimes_per_write: 24
 
 model:

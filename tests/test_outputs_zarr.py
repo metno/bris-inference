@@ -346,6 +346,12 @@ def test_forecast_added_in_blocks(tmp_path, time_chunk, per_write):
             for chunk in range(num_chunks)
             for member in range(pm.num_members)
         )
+        # The lead times after the last whole chunk are held, as the blocks they came in
+        num_held = 0 if end == 7 else end % time_chunk
+        assert [sum(len(b) for b in held) for held in blocks._held.values()] == (
+            [num_held] * pm.num_members if num_held > 0 else []
+        )
+        assert all(len(b) <= per_write for held in blocks._held.values() for b in held)
     assert blocks._held == {} and blocks._accumulated == {}
 
     assert_same(open_zarr(tmp_path / "whole.zarr"), open_zarr(tmp_path / "blocks.zarr"))

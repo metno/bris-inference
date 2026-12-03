@@ -452,7 +452,7 @@
             "type": "string"
         },
         "leadtimes_per_write": {
-            "description": "Write each forecast in blocks of this many lead times while it is running, so that no more than a block is held in memory (for long forecasts). Default: a forecast is written when it is complete",
+            "description": "Write each forecast in blocks of this many lead times while it is running, so that only a few blocks are in memory at a time (for long forecasts). A zarr output writes whole time chunks and holds the lead times of a chunk until it is full: set its chunks.time, since the default chunk can span the whole forecast, and use a multiple of it here. Default: a forecast is written when it is complete",
             "type": "integer",
             "minimum": 1
         },

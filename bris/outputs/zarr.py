@@ -157,9 +157,9 @@ class Zarr(Output):
 
         # Accumulated variables at the end of the last block written, per store and member
         self._accumulated: dict[tuple[int, int], dict[str, np.ndarray]] = {}
-        # The lead times at the end of the last block that did not fill a chunk, per store
-        # and member: they are written with the next block
-        self._held: dict[tuple[int, int], np.ndarray] = {}
+        # The lead times since the last whole chunk, per store and member, as the blocks
+        # they came in: they are written when a later block fills the chunk
+        self._held: dict[tuple[int, int], list[np.ndarray]] = {}
         # The stores that this process has written to
         self._written: set[str] = set()
 
@@ -255,7 +255,7 @@ class Zarr(Output):
 
         The blocks of a member must be written in order, each by one call. Only whole chunks
         are written: the lead times at the end of a block that do not fill a chunk are held
-        back and written with the next block, so that a chunk in the store is always complete.
+        back until a later block fills it, so that a chunk in the store is always complete.
         The store is converted (if asked for) when a single-member forecast is complete; with
         several members, on finalize.
 
@@ -274,18 +274,23 @@ class Zarr(Output):
             self._accumulated[key] = {}
             self._held.pop(key, None)
             self._written.add(path)
-        held = self._held.pop(key, None)
-        if held is not None:
-            pred = np.concatenate([held, pred])
-            start -= len(held)
-        last = start + len(pred) >= len(times)
-        if not last:
-            num_held = (start + len(pred)) % self._time_chunk()
-            if num_held > 0:
-                self._held[key] = pred[len(pred) - num_held :].copy()
-                pred = pred[: len(pred) - num_held]
-            if len(pred) == 0:
-                return
+        held = self._held.pop(key, [])
+        num_held = sum(len(block) for block in held)
+        end = start + len(pred)
+        last = end >= len(times)
+        # The lead times after the last whole chunk are held
+        num_kept = 0 if last else end % self._time_chunk()
+        if num_kept >= num_held + len(pred):
+            # Still no whole chunk. A copy: pred can be part of a larger array
+            self._held[key] = held + [pred.copy()]
+            return
+        if num_kept > 0:
+            self._held[key] = [pred[len(pred) - num_kept :].copy()]
+            pred = pred[: len(pred) - num_kept]
+        if held:
+            pred = np.concatenate(held + [pred])
+            start -= num_held
+            del held  # released before the write
         root = zarr.open_group(path, mode="r+")
         ensemble = self.pm.num_members > 1
         accumulated = self._accumulated[key]
