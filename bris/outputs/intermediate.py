@@ -34,10 +34,7 @@ class Intermediate(Output):
 
     def _add_forecast(self, times, ensemble_member, pred, start=0) -> None:
         t0 = time.perf_counter()
-        # The forecast reference time, from the time of the first lead time in pred
-        filename = self.get_filename(
-            utils.datetime_to_unixtime(times[0]) - int(self.pm.leadtimes[start])
-        )
+        filename = self.get_filename(self.forecast_reference_time(times, start))
         shape = self.member_shape + (self.pm.num_members,)
 
         def build(tmp: str) -> None:

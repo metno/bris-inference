@@ -369,11 +369,65 @@ def test_blocks_that_are_not_a_forecast(tmp_path):
     pred = get_pred(pm)[..., 0]
     times = get_times(pm)
     output = Zarr(pm, "", str(tmp_path / "test.zarr"))
+    output.add_forecast(times[:2], 0, pred[:2], last=False)
     with pytest.raises(ValueError, match="not the lead times 2 to 3"):
         # The times of lead times 2 and 4
         output.add_forecast(times[[2, 4]], 0, pred[2:4], 2, last=False)
     with pytest.raises(AssertionError):
         output.add_forecast(times[5:], 0, pred[4:], 5)
+
+
+@pytest.mark.parametrize("output_type", ["zarr", "intermediate"])
+def test_blocks_out_of_order(tmp_path, output_type):
+    """A block must start where the block before it ended"""
+    pm = get_pm(num_members=2, num_leadtimes=7)
+    pred = get_pred(pm)
+    times = get_times(pm)
+    if output_type == "zarr":
+        output = Zarr(pm, "", str(tmp_path / "test.zarr"), chunks={"time": 2})
+    else:
+        output = Intermediate(pm, str(tmp_path / "work"))
+
+    def add(member, start, end):
+        output.add_forecast(
+            times[start:end], member, pred[start:end, ..., member], start, last=end == 7
+        )
+
+    with pytest.raises(ValueError, match="no block of it is waiting"):
+        add(0, 3, 7)
+    add(0, 0, 3)
+    with pytest.raises(
+        ValueError, match="lead time 4 .* member 0, .* end at lead time 3"
+    ):
+        # Skips lead time 3
+        add(0, 4, 7)
+    with pytest.raises(ValueError, match="lead time 2 .* end at lead time 3"):
+        # Repeats lead time 2
+        add(0, 2, 7)
+    with pytest.raises(ValueError, match="member 1, .* no block of it is waiting"):
+        # The other member has no blocks yet
+        add(1, 3, 7)
+    # A forecast can be started again; the members are added in turns
+    add(0, 0, 3)
+    add(1, 0, 2)
+    add(0, 3, 7)
+    add(1, 2, 7)
+    with pytest.raises(ValueError, match="no block of it is waiting"):
+        add(0, 3, 7)
+
+    whole = (
+        Zarr(pm, "", str(tmp_path / "whole.zarr"), chunks={"time": 2})
+        if output_type == "zarr"
+        else Intermediate(pm, str(tmp_path / "whole"))
+    )
+    for member in range(2):
+        whole.add_forecast(times, member, pred[..., member])
+    if output_type == "zarr":
+        assert_same(
+            open_zarr(tmp_path / "test.zarr"), open_zarr(tmp_path / "whole.zarr")
+        )
+    else:
+        np.testing.assert_array_equal(output.get_forecast(FRT), whole.get_forecast(FRT))
 
 
 @pytest.mark.parametrize("output_type", ["netcdf", "zarr"])

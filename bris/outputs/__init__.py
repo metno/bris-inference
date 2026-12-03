@@ -4,7 +4,7 @@ from abc import abstractmethod
 
 import numpy as np
 
-from bris import derived, sources
+from bris import derived, sources, utils
 from bris.predict_metadata import PredictMetadata
 from bris.utils import LOGGER
 
@@ -112,6 +112,9 @@ class Output:
 
         self.pm = predict_metadata
         self.extra_variables = extra_variables
+        # The lead time that the next block must start at, per forecast (reference time and
+        # member) that has been added in part
+        self._next_start: dict[tuple[int, int], int] = {}
 
     def add_forecast(
         self,
@@ -172,10 +175,40 @@ class Output:
         assert ensemble_member >= 0
         assert ensemble_member < self.pm.num_members
 
+        frt = self.forecast_reference_time(times, start)
+        key = (frt, ensemble_member)
+        if start > 0 and self._next_start.get(key) != start:
+            expected = self._next_start.get(key)
+            raise ValueError(
+                f"A block that starts at lead time {start} of the forecast from "
+                f"{utils.unixtime_to_datetime(frt)}, member {ensemble_member}, does not "
+                "continue it: "
+                + (
+                    "no block of it is waiting for more"
+                    if expected is None
+                    else f"the blocks before it end at lead time {expected}"
+                )
+            )
+        if start + pred.shape[0] < self.pm.num_leadtimes:
+            self._next_start[key] = start + pred.shape[0]
+        else:
+            self._next_start.pop(key, None)
+
         t1 = time.perf_counter()
         self._add_forecast(times, ensemble_member, pred, start)
         LOGGER.debug(
             f"outputs.add_forecast called _add_forecast in {time.perf_counter() - t1:.1f}s"
+        )
+
+    def forecast_reference_time(self, times: list, start: int = 0) -> int:
+        """The reference time (unixtime) of the forecast that a block belongs to
+
+        Args:
+            times: The times of the lead times in the block
+            start: Index of the first of them in the lead times of the forecast
+        """
+        return int(utils.datetime_to_unixtime(times[0])) - int(
+            np.round(self.pm.leadtimes[start])
         )
 
     def forecast_times(self, times: list, start: int = 0) -> list[np.datetime64]:
