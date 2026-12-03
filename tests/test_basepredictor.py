@@ -1,11 +1,14 @@
 """The predict_step contract of BasePredictor: a subclass only implements forecast()."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
 from anemoi.utils.config import DotDict
 
 from bris.model.basepredictor import BasePredictor
+from bris.writer import CustomWriter
 
 
 class _Checkpoint:
@@ -121,3 +124,25 @@ def test_predict_step_writes_blocks():
 
     with pytest.raises(ValueError, match="leadtimes_per_write"):
         _Predictor(leadtimes_per_write=0)
+
+
+class _Writer(CustomWriter):
+    def __init__(self):
+        self.blocks = []
+
+    def write(self, prediction):
+        self.blocks.append(prediction)
+
+
+def test_write_block_needs_a_writer():
+    """The blocks of a forecast go to the CustomWriter of the trainer. Without one they would
+    be lost, so that is an error"""
+    predictor = _Predictor()
+    writer = _Writer()
+    predictor.trainer = SimpleNamespace(callbacks=[object(), writer])
+    BasePredictor.write_block(predictor, {"start": 0})
+    assert writer.blocks == [{"start": 0}]
+
+    predictor.trainer = SimpleNamespace(callbacks=[object()])
+    with pytest.raises(RuntimeError, match="CustomWriter"):
+        BasePredictor.write_block(predictor, {"start": 0})

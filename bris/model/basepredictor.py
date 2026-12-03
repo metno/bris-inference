@@ -251,9 +251,15 @@ class BasePredictor(pl.LightningModule):
         Args:
             prediction (dict): As ``predict_step`` returns it.
         """
-        for callback in self.trainer.callbacks:
-            if isinstance(callback, CustomWriter):
-                callback.write(prediction)
+        writers = [c for c in self.trainer.callbacks if isinstance(c, CustomWriter)]
+        if not writers:
+            # The block would be lost
+            raise RuntimeError(
+                "leadtimes_per_write needs a CustomWriter among the callbacks of the "
+                "trainer, to take the blocks of a forecast while it is running"
+            )
+        for writer in writers:
+            writer.write(prediction)
 
     def _prediction(self, outputs: list, start: int = 0, last: bool = True) -> dict:
         """
