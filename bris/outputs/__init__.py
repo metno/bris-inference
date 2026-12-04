@@ -4,7 +4,7 @@ from abc import abstractmethod
 
 import numpy as np
 
-from bris import derived, sources
+from bris import derived, sources, utils
 from bris.predict_metadata import PredictMetadata
 from bris.utils import LOGGER
 
@@ -112,14 +112,29 @@ class Output:
 
         self.pm = predict_metadata
         self.extra_variables = extra_variables
+        # The lead time that the next block must start at, per forecast (reference time and
+        # member) that has been added in part
+        self._next_start: dict[tuple[int, int], int] = {}
 
-    def add_forecast(self, times: list, ensemble_member: int, pred: np.ndarray):
+    def add_forecast(
+        self,
+        times: list,
+        ensemble_member: int,
+        pred: np.ndarray,
+        start: int = 0,
+        last: bool = True,
+    ):
         """Registers a forecast from a single ensemble member in the output
 
+        A forecast can be added in several calls, each with a block of consecutive lead times:
+        the blocks of a member must be added in order.
+
         Args:
-            times: List of np.datetime64 objects
+            times: List of np.datetime64 objects, the times of the lead times in pred
             ensemble_member: Which ensemble member is this?
             pred: 3D numpy array with dimensions (leadtime, location, variable)
+            start: Index of the first lead time in pred, in the lead times of the forecast
+            last: Whether the forecast ends with this block: it must then be complete
         """
 
         # Append extra variables to prediction
@@ -145,7 +160,13 @@ class Output:
             f"outputs.add_forecast Calculate extra variables {self.extra_variables} in {time.perf_counter() - t0:.1f}s"
         )
 
-        assert pred.shape[0] == self.pm.num_leadtimes
+        assert start >= 0
+        assert start + pred.shape[0] <= self.pm.num_leadtimes
+        if last and start + pred.shape[0] < self.pm.num_leadtimes:
+            raise ValueError(
+                f"The forecast ends after {start + pred.shape[0]} lead times, but the "
+                f"output has {self.pm.num_leadtimes}"
+            )
         assert pred.shape[1] == len(self.pm.lats)
         assert pred.shape[2] == len(self.pm.variables), (
             pred.shape[2],
@@ -154,15 +175,67 @@ class Output:
         assert ensemble_member >= 0
         assert ensemble_member < self.pm.num_members
 
+        frt = self.forecast_reference_time(times, start)
+        key = (frt, ensemble_member)
+        if start > 0 and self._next_start.get(key) != start:
+            expected = self._next_start.get(key)
+            raise ValueError(
+                f"A block that starts at lead time {start} of the forecast from "
+                f"{utils.unixtime_to_datetime(frt)}, member {ensemble_member}, does not "
+                "continue it: "
+                + (
+                    "no block of it is waiting for more"
+                    if expected is None
+                    else f"the blocks before it end at lead time {expected}"
+                )
+            )
+        if start + pred.shape[0] < self.pm.num_leadtimes:
+            self._next_start[key] = start + pred.shape[0]
+        else:
+            self._next_start.pop(key, None)
+
         t1 = time.perf_counter()
-        self._add_forecast(times, ensemble_member, pred)
+        self._add_forecast(times, ensemble_member, pred, start)
         LOGGER.debug(
             f"outputs.add_forecast called _add_forecast in {time.perf_counter() - t1:.1f}s"
         )
 
+    def forecast_reference_time(self, times: list, start: int = 0) -> int:
+        """The reference time (unixtime) of the forecast that a block belongs to
+
+        Args:
+            times: The times of the lead times in the block
+            start: Index of the first of them in the lead times of the forecast
+        """
+        return int(utils.datetime_to_unixtime(times[0])) - int(
+            np.round(self.pm.leadtimes[start])
+        )
+
+    def forecast_times(self, times: list, start: int = 0) -> list[np.datetime64]:
+        """The times of all the lead times of a forecast, given a block of them
+
+        Args:
+            times: The times of consecutive lead times of the forecast
+            start: Index of the first of them in the lead times of the forecast
+        """
+        leadtimes = np.round(np.asarray(self.pm.leadtimes, dtype=float)).astype(
+            "timedelta64[s]"
+        )
+        forecast_times = times[0] - leadtimes[start] + leadtimes
+        block = forecast_times[start : start + len(times)]
+        if not np.array_equal(np.asarray(times, dtype=block.dtype), block):
+            raise ValueError(
+                f"The times {times[0]} to {times[-1]} are not the lead times {start} to "
+                f"{start + len(times) - 1} of a forecast, which are {block[0]} to {block[-1]}"
+            )
+        return list(forecast_times)
+
     @abstractmethod
-    def _add_forecast(self, times: list, ensemble_member: int, pred: np.ndarray):
-        """Subclasses should implement this"""
+    def _add_forecast(
+        self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
+    ):
+        """Subclasses should implement this: see add_forecast, which has added the extra
+        variables to pred and checked that the block continues its forecast"""
         raise NotImplementedError()
 
     def finalize(self):

@@ -157,6 +157,9 @@ class Zarr(Output):
 
         # Accumulated variables at the end of the last block written, per store and member
         self._accumulated: dict[tuple[int, int], dict[str, np.ndarray]] = {}
+        # The lead times since the last whole chunk, per store and member, as the blocks
+        # they came in: they are written when a later block fills the chunk
+        self._held: dict[tuple[int, int], list[np.ndarray]] = {}
         # The stores that this process has written to
         self._written: set[str] = set()
 
@@ -239,18 +242,22 @@ class Zarr(Output):
         ]
 
     def _add_forecast(
-        self, times: list, ensemble_member: int, pred: np.ndarray
+        self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
     ) -> None:
-        self.write_block(times, ensemble_member, pred)
+        self.write_block(
+            self.forecast_times(times, start), ensemble_member, pred, start
+        )
 
     def write_block(
         self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
     ) -> None:
         """Write a block of consecutive lead times of one ensemble member to the store
 
-        The blocks of a member must be written in order, each by one call. The store is
-        converted (if asked for) when a single-member forecast is complete; with several
-        members, on finalize.
+        The blocks of a member must be written in order, each by one call. Only whole chunks
+        are written: the lead times at the end of a block that do not fill a chunk are held
+        back until a later block fills it, so that a chunk in the store is always complete.
+        The store is converted (if asked for) when a single-member forecast is complete; with
+        several members, on finalize.
 
         Args:
             times: All the times of the forecast (np.datetime64), also outside this block
@@ -265,7 +272,25 @@ class Zarr(Output):
         if start == 0:
             self._ensure_store(path, frt, times, ensemble_member)
             self._accumulated[key] = {}
+            self._held.pop(key, None)
             self._written.add(path)
+        held = self._held.pop(key, [])
+        num_held = sum(len(block) for block in held)
+        end = start + len(pred)
+        last = end >= len(times)
+        # The lead times after the last whole chunk are held
+        num_kept = 0 if last else end % self._time_chunk()
+        if num_kept >= num_held + len(pred):
+            # Still no whole chunk. A copy: pred can be part of a larger array
+            self._held[key] = held + [pred.copy()]
+            return
+        if num_kept > 0:
+            self._held[key] = [pred[len(pred) - num_kept :].copy()]
+            pred = pred[: len(pred) - num_kept]
+        if held:
+            pred = np.concatenate(held + [pred])
+            start -= num_held
+            del held  # released before the write
         root = zarr.open_group(path, mode="r+")
         ensemble = self.pm.num_members > 1
         accumulated = self._accumulated[key]
@@ -290,7 +315,7 @@ class Zarr(Output):
             # list: raise what a thread raised
             list(pool.map(write, self.layout.extract_variables))
 
-        if start + len(pred) >= len(times):
+        if last:
             del self._accumulated[key]
             if not ensemble and self.has_targets:
                 # Nothing more will be written to the store
@@ -395,7 +420,8 @@ class Zarr(Output):
 
     def finalize(self) -> None:
         """Convert the stores, if asked for. A store that is not converted needs no
-        finalizing: it is complete when its last member has been written."""
+        finalizing: it is complete when its last member has been written. Raises if a
+        forecast was added in blocks that stopped before its last lead time."""
         t0 = pytime.perf_counter()
         if self.has_targets and self.pm.num_members > 1:
             # Single-member stores were converted when they were written
@@ -416,6 +442,16 @@ class Zarr(Output):
         utils.LOGGER.debug(
             f"{type(self).__name__}.finalize: {pytime.perf_counter() - t0:.1f}s"
         )
+        if self._accumulated:
+            # add_forecast refuses a forecast that ends early: these blocks came another way
+            unfinished = [
+                f"{utils.unixtime_to_datetime(frt)} member {member}"
+                for frt, member in sorted(self._accumulated)
+            ]
+            raise RuntimeError(
+                f"{type(self).__name__}: not all lead times were written of the forecasts "
+                f"{unfinished}. Their stores are incomplete and were kept."
+            )
 
     def _cleanup(self) -> None:
         """Nothing to clean up: the stores are the output"""

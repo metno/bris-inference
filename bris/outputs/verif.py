@@ -131,12 +131,15 @@ class Verif(Output):
         self.remove_intermediate = remove_intermediate
         self.compression = compression
 
-    def _add_forecast(self, times: list, ensemble_member: int, pred: np.array) -> None:
+    def _add_forecast(
+        self, times: list, ensemble_member: int, pred: np.array, start: int = 0
+    ) -> None:
         """Add forecasts to this object. Will be written when .write() is called
 
         Args:
             times: List of np.datetime64 objects
             pred: 3D array of forecasts with dimensions (time, points, variables)
+            start: Index of the first lead time in pred, in the lead times of the forecast
         """
 
         Iv = self.pm.variables.index(self.variable)
@@ -200,7 +203,10 @@ class Verif(Output):
             from_units = anemoi_units
             bris.units.convert(interpolated_pred, from_units, to_units, inplace=True)
 
-        self.intermediate.add_forecast(times, ensemble_member, interpolated_pred)
+        # last: add_forecast has checked the block against the end of the forecast
+        self.intermediate.add_forecast(
+            times, ensemble_member, interpolated_pred, start, last=False
+        )
 
     @property
     def _is_gridded_input(self) -> bool:

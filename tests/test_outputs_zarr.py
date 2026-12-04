@@ -12,6 +12,7 @@ import bris.convert
 import bris.outputs.zarr
 from bris import outputs, zarrstore
 from bris.outputs.grib import Grib
+from bris.outputs.intermediate import Intermediate
 from bris.outputs.netcdf import Netcdf
 from bris.outputs.zarr import Zarr
 from bris.predict_metadata import PredictMetadata
@@ -298,6 +299,233 @@ def test_blocks(tmp_path):
     a, b = open_zarr(tmp_path / "whole.zarr"), open_zarr(tmp_path / "blocks.zarr")
     assert np.all(np.isfinite(a["precipitation_amount_acc"].values))
     assert_same(a, b)
+
+
+def chunk_files(store, name):
+    """The chunks of a variable that are in the store"""
+    return sorted(
+        f for f in os.listdir(os.path.join(store, name)) if not f.startswith(".")
+    )
+
+
+@pytest.mark.parametrize("time_chunk", [1, 2, 3, 7])
+@pytest.mark.parametrize("per_write", [1, 2, 3, 4])
+def test_forecast_added_in_blocks(tmp_path, time_chunk, per_write):
+    """A forecast added in blocks of lead times, as when it is written while it is running,
+    gives the same store as one added whole, whatever the blocks are to the chunks. Only whole
+    chunks are written: what does not fill one waits for the next block."""
+    pm = get_pm(num_members=2, num_leadtimes=7)
+    pred = get_pred(pm)
+    times = get_times(pm)
+    kwargs = {
+        "variables": ["2t", "tp", "10u", "10v"],
+        "accumulated_variables": ["tp"],
+        "extra_variables": ["ws"],
+        "domain_name": "meps",
+        "chunks": {"time": time_chunk},
+    }
+
+    whole = Zarr(pm, "", str(tmp_path / "whole.zarr"), **kwargs)
+    add_members(whole, pm, pred)
+    blocks = Zarr(pm, "", str(tmp_path / "blocks.zarr"), **kwargs)
+    for start in range(0, 7, per_write):
+        end = min(start + per_write, 7)
+        for member in range(pm.num_members):
+            blocks.add_forecast(
+                times[start:end],
+                member,
+                pred[start:end, ..., member],
+                start,
+                last=end == 7,
+            )
+        # The chunks that the lead times so far fill, and at the end the last one
+        num_chunks = -(-end // time_chunk) if end == 7 else end // time_chunk
+        files = chunk_files(tmp_path / "blocks.zarr", "air_temperature_2m")
+        assert files == sorted(
+            f"{chunk}.0.{member}.0.0"
+            for chunk in range(num_chunks)
+            for member in range(pm.num_members)
+        )
+        # The lead times after the last whole chunk are held, as the blocks they came in
+        num_held = 0 if end == 7 else end % time_chunk
+        assert [sum(len(b) for b in held) for held in blocks._held.values()] == (
+            [num_held] * pm.num_members if num_held > 0 else []
+        )
+        assert all(len(b) <= per_write for held in blocks._held.values() for b in held)
+    assert blocks._held == {} and blocks._accumulated == {}
+
+    assert_same(open_zarr(tmp_path / "whole.zarr"), open_zarr(tmp_path / "blocks.zarr"))
+    for name in ["air_temperature_2m", "precipitation_amount_acc", "wind_speed_10m"]:
+        a = zarr.open_group(str(tmp_path / "whole.zarr"), "r")[name]
+        b = zarr.open_group(str(tmp_path / "blocks.zarr"), "r")[name]
+        assert a.chunks == b.chunks
+        assert chunk_files(tmp_path / "whole.zarr", name) == chunk_files(
+            tmp_path / "blocks.zarr", name
+        )
+
+
+def test_blocks_that_are_not_a_forecast(tmp_path):
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    output = Zarr(pm, "", str(tmp_path / "test.zarr"))
+    output.add_forecast(times[:2], 0, pred[:2], last=False)
+    with pytest.raises(ValueError, match="not the lead times 2 to 3"):
+        # The times of lead times 2 and 4
+        output.add_forecast(times[[2, 4]], 0, pred[2:4], 2, last=False)
+    with pytest.raises(AssertionError):
+        output.add_forecast(times[5:], 0, pred[4:], 5)
+
+
+@pytest.mark.parametrize("output_type", ["zarr", "intermediate"])
+def test_blocks_out_of_order(tmp_path, output_type):
+    """A block must start where the block before it ended"""
+    pm = get_pm(num_members=2, num_leadtimes=7)
+    pred = get_pred(pm)
+    times = get_times(pm)
+    if output_type == "zarr":
+        output = Zarr(pm, "", str(tmp_path / "test.zarr"), chunks={"time": 2})
+    else:
+        output = Intermediate(pm, str(tmp_path / "work"))
+
+    def add(member, start, end):
+        output.add_forecast(
+            times[start:end], member, pred[start:end, ..., member], start, last=end == 7
+        )
+
+    with pytest.raises(ValueError, match="no block of it is waiting"):
+        add(0, 3, 7)
+    add(0, 0, 3)
+    with pytest.raises(
+        ValueError, match="lead time 4 .* member 0, .* end at lead time 3"
+    ):
+        # Skips lead time 3
+        add(0, 4, 7)
+    with pytest.raises(ValueError, match="lead time 2 .* end at lead time 3"):
+        # Repeats lead time 2
+        add(0, 2, 7)
+    with pytest.raises(ValueError, match="member 1, .* no block of it is waiting"):
+        # The other member has no blocks yet
+        add(1, 3, 7)
+    # A forecast can be started again; the members are added in turns
+    add(0, 0, 3)
+    add(1, 0, 2)
+    add(0, 3, 7)
+    add(1, 2, 7)
+    with pytest.raises(ValueError, match="no block of it is waiting"):
+        add(0, 3, 7)
+
+    whole = (
+        Zarr(pm, "", str(tmp_path / "whole.zarr"), chunks={"time": 2})
+        if output_type == "zarr"
+        else Intermediate(pm, str(tmp_path / "whole"))
+    )
+    for member in range(2):
+        whole.add_forecast(times, member, pred[..., member])
+    if output_type == "zarr":
+        assert_same(
+            open_zarr(tmp_path / "test.zarr"), open_zarr(tmp_path / "whole.zarr")
+        )
+    else:
+        np.testing.assert_array_equal(output.get_forecast(FRT), whole.get_forecast(FRT))
+
+
+@pytest.mark.parametrize("output_type", ["netcdf", "zarr"])
+def test_forecast_cut_short(tmp_path, caplog, output_type):
+    """A forecast written in blocks that stops before its end (a killed run) leaves a store
+    with whole chunks only: it is seen to be incomplete, so it is kept when it is converted"""
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    netcdf = str(tmp_path / "%Y%m%dT%HZ.nc")
+    if output_type == "netcdf":
+        output = Netcdf(pm, str(tmp_path / "work"), netcdf, variables=["2t"])
+    else:
+        output = Zarr(
+            pm,
+            "",
+            str(tmp_path / "%Y%m%dT%HZ.zarr"),
+            variables=["2t"],
+            chunks={"time": 2},
+            convert=[{"netcdf": {"filename_pattern": netcdf}}],
+            remove_after_convert=True,
+        )
+    output.add_forecast(times[:3], 0, pred[:3], 0, last=False)
+    output.add_forecast(times[3:5], 0, pred[3:5], 3, last=False)
+    assert not os.path.exists(tmp_path / "20230101T06Z.nc")
+
+    (path,) = output.get_stores()
+    store = bris.convert.Store(path)
+    # 5 of 7 lead times: 5 of 7 chunks of one lead time, 2 of 4 chunks of two
+    written = (5, 7) if output_type == "netcdf" else (2, 4)
+    assert store.chunks_written("air_temperature_2m") == {(0,): written}
+    assert store.missing() == ([], ["air_temperature_2m"])
+
+    with caplog.at_level(logging.WARNING, logger="bris"):
+        bris.convert.convert(path)
+    assert "incomplete data for ['air_temperature_2m']" in caplog.text
+    assert os.path.isdir(path)
+    ds = open_netcdf(tmp_path / "20230101T06Z.nc")
+    values = ds["air_temperature_2m"].values[:, 0]
+    num_written = written[0] * (1 if output_type == "netcdf" else 2)
+    expected = pred[:, :, pm.variables.index("2t")].reshape(7, 3, 4)
+    assert np.array_equal(values[:num_written], expected[:num_written])
+    assert np.all(np.isnan(values[num_written:]))
+
+
+def test_single_member_converted_after_last_block(tmp_path):
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    kwargs = {"variables": ["2t", "tp"], "accumulated_variables": ["tp"]}
+    whole = Netcdf(pm, str(tmp_path / "w"), str(tmp_path / "whole.nc"), **kwargs)
+    whole.add_forecast(times, 0, pred)
+    blocks = Netcdf(pm, str(tmp_path / "b"), str(tmp_path / "blocks.nc"), **kwargs)
+    for start in [0, 3, 6]:
+        assert not os.path.exists(tmp_path / "blocks.nc")
+        blocks.add_forecast(
+            times[start : start + 3], 0, pred[start : start + 3], start, last=start == 6
+        )
+    assert_same(open_netcdf(tmp_path / "whole.nc"), open_netcdf(tmp_path / "blocks.nc"))
+
+
+@pytest.mark.parametrize("output_type", ["netcdf", "zarr", "intermediate"])
+def test_forecast_that_ends_early(tmp_path, output_type):
+    """A forecast whose last block does not reach the last lead time is refused: the
+    predictor made fewer lead times than the outputs were set up for"""
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    if output_type == "netcdf":
+        output = Netcdf(pm, str(tmp_path / "work"), str(tmp_path / "test.nc"))
+    elif output_type == "zarr":
+        output = Zarr(pm, "", str(tmp_path / "test.zarr"))
+    else:
+        output = Intermediate(pm, str(tmp_path / "work"))
+    with pytest.raises(
+        ValueError, match="ends after 5 lead times, but the output has 7"
+    ):
+        output.add_forecast(times[:5], 0, pred[:5])
+    output.add_forecast(times[:3], 0, pred[:3], last=False)
+    with pytest.raises(
+        ValueError, match="ends after 5 lead times, but the output has 7"
+    ):
+        output.add_forecast(times[3:5], 0, pred[3:5], 3)
+
+
+def test_finalize_with_an_unfinished_forecast(tmp_path):
+    """Blocks that stop before the end of the forecast and are never said to be the last:
+    finalize does not pass over the lead times that were not written"""
+    pm = get_pm(num_leadtimes=7)
+    pred = get_pred(pm)[..., 0]
+    times = get_times(pm)
+    output = Netcdf(pm, str(tmp_path / "work"), str(tmp_path / "test.nc"))
+    output.add_forecast(times[:3], 0, pred[:3], last=False)
+    output.add_forecast(times[3:5], 0, pred[3:5], 3, last=False)
+    with pytest.raises(RuntimeError, match="2023-01-01T06:00:00 member 0"):
+        output.finalize()
+    assert not os.path.exists(tmp_path / "test.nc")
+    assert len(output.get_stores()) == 1
 
 
 def _write_member(path, member, num_members, barrier):

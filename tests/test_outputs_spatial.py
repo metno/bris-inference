@@ -156,3 +156,43 @@ def test_DCTPowerSpectrum():
 if __name__ == "__main__":
     test_SHPowerSpectrum()
     test_DCTPowerSpectrum()
+
+
+def test_forecast_added_in_blocks():
+    """A forecast added in blocks of lead times, as when it is written while it is running,
+    gives the same file as one added whole"""
+    variables = ["z_500", "t_850", "msl"]
+    lats, lons, field_shape = get_test_regular_latlons()
+    leadtimes = np.arange(0, 3600 * 4, 3600)
+    num_members = 2
+    pm = PredictMetadata(
+        variables, lats, lons, np.ones(len(lats)), leadtimes, num_members, field_shape
+    )
+    rng = np.random.default_rng(0)
+    pred = rng.random(pm.shape + [num_members])
+    times = 1672552800 + leadtimes
+
+    files = {}
+    with tempfile.TemporaryDirectory() as temp_dir:
+        for name, blocks in {
+            "whole": [(0, 4)],
+            "blocks": [(0, 1), (1, 3), (3, 4)],
+        }.items():
+            filename = os.path.join(temp_dir, f"{name}.nc")
+            output = DCTPowerSpectrum(
+                pm, os.path.join(temp_dir, name), filename, "msl", domain_name="meps"
+            )
+            for start, end in blocks:
+                for member in range(num_members):
+                    output.add_forecast(
+                        times[start:end],
+                        member,
+                        pred[start:end, ..., member],
+                        start,
+                        last=end == 4,
+                    )
+            output.finalize()
+            with xr.open_dataset(filename) as file:
+                files[name] = file.load()
+    assert np.all(np.isfinite(files["whole"]["power_spectrum_msl"].values))
+    xr.testing.assert_identical(files["whole"], files["blocks"])

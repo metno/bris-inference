@@ -32,9 +32,9 @@ class Intermediate(Output):
         """Shape of what is saved for one ensemble member"""
         return tuple(self.pm.shape)
 
-    def _add_forecast(self, times, ensemble_member, pred) -> None:
+    def _add_forecast(self, times, ensemble_member, pred, start=0) -> None:
         t0 = time.perf_counter()
-        filename = self.get_filename(times[0])
+        filename = self.get_filename(self.forecast_reference_time(times, start))
         shape = self.member_shape + (self.pm.num_members,)
 
         def build(tmp: str) -> None:
@@ -47,10 +47,13 @@ class Intermediate(Output):
                 compressor=None,
             )
 
-        zarrstore.ensure(
-            filename, build, fingerprint=str(shape), replace=ensemble_member == 0
-        )
-        zarr.open_group(filename, mode="r+")["data"][..., ensemble_member] = pred
+        if start == 0:
+            zarrstore.ensure(
+                filename, build, fingerprint=str(shape), replace=ensemble_member == 0
+            )
+        # A member is one chunk: a block of its lead times rewrites the chunk
+        data = zarr.open_group(filename, mode="r+")["data"]
+        data[start : start + len(pred), ..., ensemble_member] = pred
         utils.LOGGER.debug(
             f"Intermediate._add_forecast for {filename} in {time.perf_counter() - t0:.1f}s"
         )

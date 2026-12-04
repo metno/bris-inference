@@ -95,6 +95,62 @@ def test_1():
             check_expected_variable(ofilename)
 
 
+def test_forecast_added_in_blocks():
+    """A forecast added in blocks of lead times, as when it is written while it is running,
+    gives the same file as one added whole"""
+    filename = (
+        os.path.dirname(os.path.abspath(__file__)) + "/files/verif_input_with_units.nc"
+    )
+    variables = ["2t", "10u"]
+    lats, lons = np.meshgrid(np.arange(50, 70), np.arange(5, 15))
+    leadtimes = np.arange(0, 3600 * 4, 3600)
+    num_members = 2
+    frt = 1672552800
+    times = frt + leadtimes
+    rng = np.random.default_rng(0)
+
+    for field_shape in [[10, 20], None]:
+        pm = PredictMetadata(
+            variables,
+            lats.flatten(),
+            lons.flatten(),
+            np.arange(lats.size),
+            leadtimes,
+            num_members,
+            field_shape,
+        )
+        pred = rng.random(pm.shape + [num_members])
+        files = {}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for name, blocks in {
+                "whole": [(0, 4)],
+                "blocks": [(0, 1), (1, 3), (3, 4)],
+            }.items():
+                output = Verif(
+                    predict_metadata=pm,
+                    workdir=os.path.join(temp_dir, f"work_{name}"),
+                    filename=os.path.join(temp_dir, f"{name}.nc"),
+                    variable="2t",
+                    obs_sources=[VerifInput(filename)],
+                    units="K",
+                    elev_gradient=-0.0065,
+                )
+                for start, end in blocks:
+                    for member in range(num_members):
+                        output.add_forecast(
+                            times[start:end],
+                            member,
+                            pred[start:end, ..., member],
+                            start,
+                            last=end == 4,
+                        )
+                output.finalize()
+                with xr.open_dataset(os.path.join(temp_dir, f"{name}.nc")) as file:
+                    files[name] = file.load()
+        assert np.any(np.isfinite(files["whole"]["fcst"].values))
+        xr.testing.assert_identical(files["whole"], files["blocks"])
+
+
 def check_expected_variable(filename):
     expected_variables = [
         "analysis",

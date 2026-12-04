@@ -121,13 +121,12 @@ class BrisPredictor(BasePredictor):
         """
         The rollout of the forecaster from one batch, see BasePredictor.forecast.
         """
-        # (valid time, {dataset: output}) per lead time
-        outputs = [(time, {})]
+        initial = {}
         x = {}
         for ds in self.model.dataset_names:
             builder = self.model.input_builders[ds]
             state = builder.build_state(batch[ds], self.model.input_times(time))
-            outputs[0][1][ds] = builder.initial_output(state, -1)
+            initial[ds] = builder.initial_output(state, -1)
 
             # Possibly have to extend this to handle imputer, see _step in forecaster.
             state = self.model.pre_process(
@@ -137,6 +136,8 @@ class BrisPredictor(BasePredictor):
             # prognostic variables; only the dynamic forcings are computed on the fly.
             builder.set_static_forcings_from_state(state[:, -1])
             x[ds] = builder.to_model_order(state)
+        yield time, initial
+        del initial
 
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             for forecast_step in range(self.forecast_length - 1):
@@ -150,10 +151,8 @@ class BrisPredictor(BasePredictor):
                     output[ds] = builder.output(
                         self.model.post_process(y_pred[ds], ds, in_place=True)
                     )
-                outputs.append((time, output))
+                yield time, output
 
                 if self.release_cache:
                     del y_pred
                     torch.cuda.empty_cache()
-
-        return outputs

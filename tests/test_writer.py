@@ -13,11 +13,15 @@ class DummyOutput:
     def __init__(self, calls):
         print("DummyOutput init")
         self.calls = calls
+        self.starts = []
+        self.last = []
 
-    def add_forecast(self, times, ensemble_member, pred):
+    def add_forecast(self, times, ensemble_member, pred, start=0, last=True):
         print("DummyOutput add_forecast")
         time.sleep(0.01)
         self.calls.put((times, ensemble_member, pred.copy()))
+        self.starts.append(start)
+        self.last.append(last)
 
 
 @pytest.fixture
@@ -75,6 +79,40 @@ def test_custom_writer_sync(prediction):
     writer.write_on_batch_end(None, None, prediction, None, None, 0, 0)
     assert calls.qsize() == 2
     writer.on_predict_end(None, None)
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_custom_writer_blocks(prediction, background):
+    """A forecast written in blocks of lead times, as a predictor does while the forecast is
+    running: the blocks reach the output in order, each with its place in the forecast"""
+    calls = Queue()
+    output = DummyOutput(calls)
+    output_dict = [
+        {
+            "decoder_name": "data",
+            "start_gridpoint": 0,
+            "end_gridpoint": 2,
+            "outputs": [output],
+        }
+    ]
+    process_list = [] if background else None
+    writer = CustomWriter(output_dict, process_list)
+    for start in [0, 3, 6]:
+        block = dict(
+            prediction,
+            start=start,
+            last=start == 6,
+            pred={"data": np.full((1, 2, 3), start)},
+        )
+        if start < 6:
+            writer.write(block)
+        else:
+            # The last block comes from predict_step
+            writer.write_on_batch_end(None, None, block, None, None, 0, 0)
+    writer.on_predict_end(None, None)
+    assert output.starts == [0, 3, 6]
+    assert output.last == [False, False, True]
+    assert [calls.get()[2][0, 0] for _ in range(3)] == [0, 3, 6]
 
 
 def _decoder_outputs(n_outputs: int):

@@ -61,3 +61,29 @@ def test_missing_member():
 
         i.cleanup()
         assert not os.path.exists(workdir)
+
+
+def test_blocks():
+    """A forecast added in blocks of lead times is saved as one added whole"""
+    pm = get_test_pm()
+    pm.num_members = 2
+    frt = 1672552800
+    times = frt + pm.leadtimes
+    rng = np.random.default_rng(0)
+    pred = rng.random(pm.shape + [pm.num_members]).astype(np.float32)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        i = Intermediate(predict_metadata=pm, workdir=f"{temp_dir}/work")
+        for start, end in [(0, 1), (1, 3), (3, 4)]:
+            for member in range(pm.num_members):
+                i.add_forecast(
+                    times[start:end],
+                    member,
+                    pred[start:end, ..., member],
+                    start,
+                    last=end == 4,
+                )
+            saved = i.get_forecast(frt)
+            assert np.array_equal(saved[:end], pred[:end])
+            assert np.all(np.isnan(saved[end:]))
+        assert i.get_forecast_reference_times() == [np.datetime64(frt, "s")]
+        assert i.num_members == 2

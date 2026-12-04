@@ -73,12 +73,12 @@ class Spatial(Output):
     """Returns {name: values} of the metric specific dimensions"""
 
     def _add_forecast(
-        self, times: list, ensemble_member: int, pred: np.ndarray
+        self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
     ) -> None:
         """Registers a forecast from a single ensemble member in the output"""
 
         metric = self.calculate_metric(pred)
-        self.intermediate._add_forecast(times, ensemble_member, metric)
+        self.intermediate._add_forecast(times, ensemble_member, metric, start)
 
     def finalize(self) -> None:
         """Writes output to file"""
@@ -190,7 +190,7 @@ class SHPowerSpectrum(Spatial):
         """Calculate the wavenumber spherical harmonic power spectrum of the variable"""
 
         var_index = self.pm.variables.index(self.variable)
-        leadtimes = self.pm.num_leadtimes
+        leadtimes = prediction.shape[0]
         metric = np.full((leadtimes,) + self.metric_shape, np.nan, dtype=np.float32)
 
         lats, lons = self.get_latlons
@@ -294,7 +294,7 @@ class DCTPowerSpectrum(Spatial):
         "Calculate the isotropic power spectrum"
 
         var_index = self.pm.variables.index(self.variable)
-        leadtimes = self.pm.num_leadtimes
+        leadtimes = prediction.shape[0]
         metric = np.full((leadtimes,) + self.metric_shape, np.nan, dtype=np.float32)
         nx, ny = self.pm.field_shape
 

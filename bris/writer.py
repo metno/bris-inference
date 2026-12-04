@@ -56,8 +56,21 @@ class CustomWriter(BasePredictionWriter):
         Args:
             prediction: This comes from predict_step in forecaster
         """
+        self.write(prediction)
 
-        # Wait for processes from the previous batch to finish
+    def write(self, prediction: dict) -> None:
+        """Pass a prediction on to the outputs
+
+        A prediction is a forecast, or a block of consecutive lead times of one: a predictor
+        that writes while the forecast is running calls this for each block, in order.
+
+        Args:
+            prediction: As predict_step returns it; "start" is the index of its first lead
+                time in the lead times of the forecast (0 if absent), and "last" whether the
+                forecast ends with it (True if absent)
+        """
+
+        # Wait for processes from the previous prediction to finish
         LOGGER.debug(f"CustomWriter process_list contains {self.process_list}")
         # process_list is None with background_write: False (synchronous writes): nothing to wait for
         while self.process_list is not None and len(self.process_list) > 0:
@@ -70,6 +83,8 @@ class CustomWriter(BasePredictionWriter):
 
         times = prediction["times"]
         ensemble_member = prediction["ensemble_member"]
+        start = prediction.get("start", 0)
+        last = prediction.get("last", True)
         if prediction["group_rank"] == 0:
             for output_dict in self.outputs:
                 pred = prediction["pred"][output_dict["decoder_name"]]
@@ -85,16 +100,21 @@ class CustomWriter(BasePredictionWriter):
                     if self.process_list is not None:
                         self.process_list.append(
                             self.pool.submit(
-                                output.add_forecast, times, ensemble_member, pred
+                                output.add_forecast,
+                                times,
+                                ensemble_member,
+                                pred,
+                                start,
+                                last,
                             )
                         )
                         LOGGER.debug(
-                            f"CustomWriter starting async add_forecast for member <{ensemble_member}>, times {times} for writing, batch_idx {batch_idx}."
+                            f"CustomWriter starting async add_forecast for member <{ensemble_member}>, times {times} for writing."
                         )
                     else:
-                        output.add_forecast(times, ensemble_member, pred)
+                        output.add_forecast(times, ensemble_member, pred, start, last)
                         LOGGER.debug(
-                            f"CustomWriter added forecast for member <{ensemble_member}>, times {times} for writing, batch_idx {batch_idx}."
+                            f"CustomWriter added forecast for member <{ensemble_member}>, times {times} for writing."
                         )
 
     def on_predict_end(
