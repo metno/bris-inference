@@ -420,7 +420,8 @@ class Zarr(Output):
 
     def finalize(self) -> None:
         """Convert the stores, if asked for. A store that is not converted needs no
-        finalizing: it is complete when its last member has been written."""
+        finalizing: it is complete when its last member has been written. Raises if a
+        forecast was added in blocks that stopped before its last lead time."""
         t0 = pytime.perf_counter()
         if self.has_targets and self.pm.num_members > 1:
             # Single-member stores were converted when they were written

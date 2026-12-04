@@ -79,7 +79,7 @@ class BasePredictor(pl.LightningModule):
                 if True.
             leadtimes_per_write
                 Write the forecast in blocks of this many lead times while it is running, so that
-                no more than a block is held in memory. Default: the whole forecast is written
+                only a few blocks are in memory at a time. Default: the whole forecast is written
                 when it is complete.
         """
 

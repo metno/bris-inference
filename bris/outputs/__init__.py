@@ -235,7 +235,7 @@ class Output:
         self, times: list, ensemble_member: int, pred: np.ndarray, start: int = 0
     ):
         """Subclasses should implement this: see add_forecast, which has added the extra
-        variables to pred"""
+        variables to pred and checked that the block continues its forecast"""
         raise NotImplementedError()
 
     def finalize(self):
