@@ -37,8 +37,8 @@ hardware:
 # This option releases unused cached/memory used by torch
 release_cache: False
 
-# Write a forecast every this many lead times while it is running, for long forecasts: a multiple of chunks.time of the zarr outputs (default: when it is complete)
-# leadtimes_per_write: 24
+# Write a forecast every this many lead times while it is running, for long forecasts (default: when it is complete)
+# leadtimes_per_write: 4
 
 model:
   _target_: bris.model.BrisPredictor
@@ -59,7 +59,7 @@ routing:
       #     filename_pattern: ${output}/pred_%Y-%m-%dT%H.zarr
       #     variables: [2t, msl, tp]
       #     extra_variables: [ws]
-      #     chunks: {time: 24, y: 256, x: 256} # optional; default: whole fields, about 100 MB per chunk
+      #     chunks: {time: 4, y: 512, x: 512} # optional; time: a divisor of leadtimes_per_write when that is set
       #     convert:
       #       - netcdf:
       #           filename_pattern: ${output}/pred_from_zarr_%Y-%m-%dT%H.nc
