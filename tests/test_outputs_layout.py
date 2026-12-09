@@ -88,6 +88,12 @@ def test_field_values_leave_the_predictions():
         (e_y * u + n_y * v).astype(np.float32).reshape(3, 6, 10),
     )
     assert not np.array_equal(fields[("x_wind_pl", 0)], pred[:, :, 4].reshape(3, 6, 10))
+    # ... which turns the wind and keeps its speed
+    np.testing.assert_allclose(
+        np.hypot(fields[("x_wind_10m", 0)], fields[("y_wind_10m", 0)]),
+        np.hypot(u, v).reshape(3, 6, 10),
+        rtol=1e-5,
+    )
     # ... and the rest is as predicted
     np.testing.assert_array_equal(
         fields[("air_temperature_2m", 0)], pred[:, :, 2].reshape(3, 6, 10)
