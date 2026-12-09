@@ -414,7 +414,8 @@ class Layout:
 
     @cached_property
     def get_projection_rotation_matrices(self) -> tuple[np.ndarray]:
-        """Precompute rotation matrices for field rotation from east/north to projected coordinates"""
+        """Precompute rotation matrices for field rotation from east/north to projected
+        coordinates. They turn the wind and keep its speed."""
         if self.proj4_str is None:
             raise ValueError("No projection defined for field rotation")
 
