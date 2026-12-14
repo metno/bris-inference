@@ -195,4 +195,7 @@ def test_forecast_added_in_blocks():
             with xr.open_dataset(filename) as file:
                 files[name] = file.load()
     assert np.all(np.isfinite(files["whole"]["power_spectrum_msl"].values))
+    # The creation time aside: the two files can be written in different seconds
+    for file in files.values():
+        assert file.attrs.pop("history").endswith("Created by bris-inference")
     xr.testing.assert_identical(files["whole"], files["blocks"])
