@@ -70,22 +70,3 @@ def test_wind_mapping_polar_stereographic_angle():
     np.testing.assert_allclose(M[:, 1, 0], np.sin(angle), atol=1e-6)
     np.testing.assert_allclose(M[:, 0, 1], -np.sin(angle), atol=1e-6)
     np.testing.assert_allclose(M[:, 1, 1], np.cos(angle), atol=1e-6)
-
-
-def test_displacement_mapping_has_the_map_scale_factor():
-    """Without normalize the mapping is that of displacements, which are stretched by the map
-    scale factor of the projection: not what a wind is to be turned with"""
-    lons = np.array([15.0, 15.0, 15.0])
-    lats = np.array([50.0, 63.3, 75.0])
-    e_x, n_x, e_y, n_y = projections.compute_local_mapping_from_lonlat(
-        lons, lats, MEPS, normalize=False
-    )
-    # Lambert conformal: true at the standard parallel, stretched away from it. The steps are
-    # taken on the WGS84 ellipsoid, the projection is on a slightly smaller sphere.
-    np.testing.assert_allclose(np.hypot(e_x, e_y), [1.0211, 0.9962, 1.0212], atol=5e-4)
-    np.testing.assert_allclose(np.hypot(n_x, n_y), [1.0240, 0.9976, 1.0217], atol=5e-4)
-
-    # The directions are those of the normalized mapping
-    u_x, _, u_y, _ = projections.compute_local_mapping_from_lonlat(lons, lats, MEPS)
-    np.testing.assert_allclose(e_x / np.hypot(e_x, e_y), u_x, atol=1e-12)
-    np.testing.assert_allclose(e_y / np.hypot(e_x, e_y), u_y, atol=1e-12)

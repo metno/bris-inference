@@ -71,30 +71,27 @@ def proj_from_ncfile(filename):
 
 
 def compute_local_mapping_from_lonlat(
-    lon, lat, proj_str, dist=1.0, return_matrix=False, normalize=True
+    lon, lat, proj_str, dist=1.0, return_matrix=False
 ):
     """
     Compute local 2x2 mapping M such that:
         [Vx, Vy]^T = M @ [u_east, v_north]^T
 
-    With normalize (the default), M turns a wind vector from east/north to the x/y axes of the
-    projection and leaves its speed as it is: the columns of M are the unit vectors that point
-    east and north in the projection. This is what x_wind/y_wind are: the wind along the grid
-    axes, in m/s.
+    M turns a wind vector from east/north to the x/y axes of the projection and leaves its
+    speed as it is: the columns of M are the unit vectors that point east and north in the
+    projection. This is what x_wind/y_wind are: the wind along the grid axes, in m/s. For a
+    conformal projection (Lambert conformal, polar stereographic), where east and north are
+    perpendicular in the projection, M is a rotation.
 
-    Without normalize, M is the mapping of displacements: a step of 1 m east or north on the
-    earth becomes k m in the projection, where k is the map scale factor of the projection at
-    that point (and a step measured on the WGS84 ellipsoid differs slightly from one on the
-    sphere of the projection). Applied to a wind, this changes the speed by the factor k, e.g.
-    by up to 2 % on the MEPS grid and by 5 to 10 % on a polar stereographic grid at 55-65 N.
+    The columns are scaled to unit length because the projection stretches distances by its
+    map scale factor (up to 2 % on the MEPS grid, 5 to 10 % on a polar stereographic grid at
+    55-65 N), which must not change the wind speed.
 
     Args:
         lon, lat : arrays (shape (...)) in degrees
         proj_str : projection string or anything accepted by pyproj.CRS.from_user_input
-        dist : step distance in metres used to estimate east/north displacements (default 1.0)
+        dist : step distance in metres used to find the directions of east and north (default 1.0)
         return_matrix : if True, return array shaped (..., 2, 2)
-        normalize : if True, scale the east and the north column of M to unit length, so that
-            M is a rotation (for a conformal projection, where the two are perpendicular)
 
     Returns:
         If return_matrix is False:
@@ -129,19 +126,14 @@ def compute_local_mapping_from_lonlat(
     x_east, y_east = to_proj.transform(lon_east, lat_east)
     x_north, y_north = to_proj.transform(lon_north, lat_north)
 
-    # compute projected displacements per metre geographic displacement
-    e_x = (x_east - x) / dist
-    e_y = (y_east - y) / dist
-    n_x = (x_north - x) / dist
-    n_y = (y_north - y) / dist
-
-    if normalize:
-        # Unit vectors: the direction of east and of north in the projection, without the
-        # map scale factor
-        e_length = np.hypot(e_x, e_y)
-        n_length = np.hypot(n_x, n_y)
-        e_x, e_y = e_x / e_length, e_y / e_length
-        n_x, n_y = n_x / n_length, n_y / n_length
+    # Unit vectors: the direction of east and of north in the projection, without the map
+    # scale factor
+    e_x, e_y = x_east - x, y_east - y
+    n_x, n_y = x_north - x, y_north - y
+    e_length = np.hypot(e_x, e_y)
+    n_length = np.hypot(n_x, n_y)
+    e_x, e_y = e_x / e_length, e_y / e_length
+    n_x, n_y = n_x / n_length, n_y / n_length
 
     if return_matrix:
         # stack into shape (..., 2, 2) where M[...,0,0]=e_x, M[...,0,1]=n_x, M[...,1,0]=e_y, M[...,1,1]=n_y
