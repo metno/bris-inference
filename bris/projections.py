@@ -77,10 +77,13 @@ def compute_local_mapping_from_lonlat(
     Compute local 2x2 mapping M such that:
         [Vx, Vy]^T = M @ [u_east, v_north]^T
 
+    The columns of M are the unit vectors that point east and north in the projection, so M
+    turns a wind to the x/y axes of the grid and keeps its speed.
+
     Args:
         lon, lat : arrays (shape (...)) in degrees
         proj_str : projection string or anything accepted by pyproj.CRS.from_user_input
-        dist : step distance in metres used to estimate east/north displacements (default 1.0)
+        dist : step distance in metres used to find the directions of east and north (default 1.0)
         return_matrix : if True, return array shaped (..., 2, 2)
 
     Returns:
@@ -91,7 +94,6 @@ def compute_local_mapping_from_lonlat(
         If return_matrix is True:
             M : array shaped (..., 2, 2)
     Notes:
-        - Use dist=1.0 if u,v are in m/s (so matrix maps m/s east/north -> m/s proj).
         - lon,lat may be any shape; results have same shape.
     """
     lon = np.asarray(lon, dtype=np.float64)
@@ -117,11 +119,14 @@ def compute_local_mapping_from_lonlat(
     x_east, y_east = to_proj.transform(lon_east, lat_east)
     x_north, y_north = to_proj.transform(lon_north, lat_north)
 
-    # compute projected displacements per metre geographic displacement
-    e_x = (x_east - x) / dist
-    e_y = (y_east - y) / dist
-    n_x = (x_north - x) / dist
-    n_y = (y_north - y) / dist
+    # Unit vectors: the direction of east and of north in the projection, without the map
+    # scale factor
+    e_x, e_y = x_east - x, y_east - y
+    n_x, n_y = x_north - x, y_north - y
+    e_length = np.hypot(e_x, e_y)
+    n_length = np.hypot(n_x, n_y)
+    e_x, e_y = e_x / e_length, e_y / e_length
+    n_x, n_y = n_x / n_length, n_y / n_length
 
     if return_matrix:
         # stack into shape (..., 2, 2) where M[...,0,0]=e_x, M[...,0,1]=n_x, M[...,1,0]=e_y, M[...,1,1]=n_y
