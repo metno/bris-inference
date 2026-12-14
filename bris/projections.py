@@ -77,15 +77,8 @@ def compute_local_mapping_from_lonlat(
     Compute local 2x2 mapping M such that:
         [Vx, Vy]^T = M @ [u_east, v_north]^T
 
-    M turns a wind vector from east/north to the x/y axes of the projection and leaves its
-    speed as it is: the columns of M are the unit vectors that point east and north in the
-    projection. This is what x_wind/y_wind are: the wind along the grid axes, in m/s. For a
-    conformal projection (Lambert conformal, polar stereographic), where east and north are
-    perpendicular in the projection, M is a rotation.
-
-    The columns are scaled to unit length because the projection stretches distances by its
-    map scale factor (up to 2 % on the MEPS grid, 5 to 10 % on a polar stereographic grid at
-    55-65 N), which must not change the wind speed.
+    The columns of M are the unit vectors that point east and north in the projection, so M
+    turns a wind to the x/y axes of the grid and keeps its speed.
 
     Args:
         lon, lat : arrays (shape (...)) in degrees
