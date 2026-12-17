@@ -41,6 +41,9 @@ class InputBuilder:
 
     advance: roll, then insert the forcings valid at the new time.
 
+    full_state / advance_full_state: The full state in data order and physical units (inputs and
+    diagnostics), e.g. the forecaster states an interpolator is run between, and its next step.
+
     initial_output / output: The required output variables of a state / a post-processed prediction.
     """
 
@@ -106,6 +109,14 @@ class InputBuilder:
                     "or set_static_forcings_from_dataset first, or build the state with "
                     "static_forcings_from_source=True"
                 )
+        elif len(self.mapping.static_forcings_input) != len(
+            self.mapping.static_forcings
+        ):
+            # Built with require_static_forcings=False: the source lacks some of them
+            raise ValueError(
+                f"The source does not hold all static forcings {self.mapping.static_forcings}; "
+                "build the state with static_forcings_from_source=False"
+            )
         x = torch.full(
             source.shape[:-1] + (len(self.mapping.all),),
             float("nan"),
@@ -258,6 +269,55 @@ class InputBuilder:
         insert_forcings(x, forcings, self.model_index.input.name_to_index, -1)
         return x
 
+    def full_state(self, state: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+        """
+        The full state in data order and physical units: a state from ``build_state`` (model
+        inputs) completed with the diagnostic variables that ``source`` holds. Diagnostics the
+        source does not hold stay NaN. A copy; ``state`` is left as it is.
+
+        This is what another model run on this model's states can read, e.g. an interpolator
+        between forecaster states (see Interpolator.forecast and advance_full_state).
+
+        Args:
+            state (torch.Tensor): From build_state(source, ...), shape (batch, time, ensemble,
+                points, variables in data order), physical units.
+            source (torch.Tensor): The dataset states it was built from.
+        """
+        x = state.clone()
+        x[..., self.mapping.diagnostic_input] = source[
+            ..., self.mapping.diagnostic_dataset
+        ].to(x.dtype)
+        return x
+
+    def advance_full_state(
+        self, x: torch.Tensor, y_physical: torch.Tensor, time: np.datetime64
+    ) -> torch.Tensor:
+        """
+        Advance a full state (see full_state) to the next step at ``time``: shift it one time
+        step and fill the last one with every model output (prognostic and diagnostic
+        variables), the static forcings of the previous step (they are constant during a
+        forecast) and the dynamic forcings valid at ``time``.
+
+        Args:
+            x (torch.Tensor): Full state, shape (batch, time, ensemble, points, variables in
+                data order), physical units.
+            y_physical (torch.Tensor): Post-processed model output, shape (batch, ensemble,
+                points, variables) or (batch, 1, ensemble, points, variables).
+            time (np.datetime64): Valid time of the model output.
+        """
+        if y_physical.ndim == x.ndim:  # models with an output-time dimension
+            y_physical = y_physical[:, -1]
+        static = x[:, -1, ..., self.mapping.static_forcings_input].clone()
+        x = x.roll(-1, dims=1)
+        x[:, -1, ..., self.mapping.outputs_input] = y_physical[
+            ..., self.mapping.outputs_model
+        ].to(x.dtype)
+        x[:, -1, ..., self.mapping.static_forcings_input] = static
+        insert_forcings(
+            x, self.dynamic_forcings(time), self.data_index.input.name_to_index, -1
+        )
+        return x
+
     def _static_forcings_on(self, device: torch.device) -> dict:
         """
         The owned static forcings on ``device``, moved there once on first use (those read from
@@ -385,6 +445,7 @@ class ModelRunner(nn.Module):
         dataset_variables: list,
         latitudes: np.ndarray,
         longitudes: np.ndarray,
+        require_static_forcings: bool = True,
     ) -> InputBuilder:
         """
         Args:
@@ -392,6 +453,9 @@ class ModelRunner(nn.Module):
             output_variables (list): Variables to output for this dataset (those the outputs require).
             dataset_variables (list): Variable order of the states the input is built from.
             latitudes, longitudes: Grid coordinates of the dataset.
+            require_static_forcings (bool): Whether the states the input is built from must
+                hold the static forcings; False when they come from a static forcings dataset
+                (see VariableMapping.build).
         """
         mapping = VariableMapping.build(
             output_variables,
@@ -399,6 +463,7 @@ class ModelRunner(nn.Module):
             self.data_index[dataset_name],
             self.model_index[dataset_name],
             dataset_name,
+            require_static_forcings=require_static_forcings,
         )
         self.input_builders[dataset_name] = InputBuilder(
             mapping,

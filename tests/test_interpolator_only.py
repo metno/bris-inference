@@ -26,6 +26,8 @@ def make_predictor(
     interpolation_length=2,
     boundary_hours=6,
     reforecast_last=None,
+    interpolator_variables=(NAMES, FORCING, DIAGNOSTIC),
+    static_forcings_variables=("lsm", "z", "cos_latitude"),
 ):
     """An InterpolatorOnly with a fake 1 h interpolator (input steps 0 and 6), built without checkpoints."""
     predictor = InterpolatorOnly.__new__(InterpolatorOnly)
@@ -39,7 +41,7 @@ def make_predictor(
     predictor.member_id = 0
 
     predictor.interpolator = ModelRunner(
-        _Checkpoint(NAMES, FORCING, DIAGNOSTIC),
+        _Checkpoint(*interpolator_variables),
         timestep=H,
         input_steps=[0, 6],
         output_steps=interp_output_steps,
@@ -53,14 +55,19 @@ def make_predictor(
     lats = np.full(POINTS, 60.0)
     lons = np.full(POINTS, 10.0)
     predictor.builder = predictor.interpolator.add_dataset(
-        "data", OUTPUT_VARIABLES, DATASET_VARIABLES, lats, lons
+        "data",
+        OUTPUT_VARIABLES,
+        DATASET_VARIABLES,
+        lats,
+        lons,
+        require_static_forcings=False,
     )
     predictor.num_output_variables = len(OUTPUT_VARIABLES)
     predictor.boundary_output_positions = InterpolatorOnly._boundary_positions(
         OUTPUT_VARIABLES, DATASET_VARIABLES
     )
     predictor.forcing_dataset = _Dataset(
-        [T0 - np.timedelta64(1, "D")], ["lsm", "z", "cos_latitude"], POINTS
+        [T0 - np.timedelta64(1, "D")], list(static_forcings_variables), POINTS
     )
     predictor.reforecast_last = resolve_reforecast_last(
         [0, 6], interp_output_steps, reforecast_last
@@ -148,3 +155,19 @@ def test_wrong_number_of_boundary_states():
 def test_boundary_timestep_must_match_input_steps():
     with pytest.raises(ValueError, match="boundary_timestep_seconds"):
         make_predictor([1, 2, 3, 4, 5], boundary_hours=3)
+
+
+def test_static_forcing_only_in_static_forcings_dataset():
+    """A static forcing that the boundary states' dataset does not hold comes from the static
+    forcings dataset."""
+    variables = (NAMES + ["sdor"], FORCING + ["sdor"], DIAGNOSTIC)
+    with pytest.raises(ValueError, match="Missing the following static forcings"):
+        run(make_predictor([1, 2, 3, 4, 5], interpolator_variables=variables), 3)
+    predictor = make_predictor(
+        [1, 2, 3, 4, 5],
+        interpolator_variables=variables,
+        static_forcings_variables=("lsm", "z", "cos_latitude", "sdor"),
+    )
+    times, values = run(predictor, 3)
+    assert times == list(range(13))
+    assert values[1:6, 0].tolist() == [1001, 1002, 1003, 1004, 1005]

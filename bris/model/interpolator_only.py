@@ -99,12 +99,15 @@ class InterpolatorOnly(BasePredictor):
 
         data_reader = datamodule.data_readers[self.ds_name]
         output_variables = required_variables[self.ds_name]
+        # The static forcings come from static_forcings_dataset (see below), so the boundary
+        # states need not hold them
         self.builder = self.interpolator.add_dataset(
             self.ds_name,
             output_variables=output_variables,
             dataset_variables=data_reader.variables,
             latitudes=data_reader.latitudes,
             longitudes=data_reader.longitudes,
+            require_static_forcings=False,
         )
         self.num_output_variables = len(output_variables)
         self.boundary_output_positions = self._boundary_positions(
