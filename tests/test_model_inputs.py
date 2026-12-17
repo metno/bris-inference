@@ -92,6 +92,11 @@ def test_variable_mapping(indices):
     assert m.static_forcings_input.tolist() == [6, 4, 2]
     assert m.dynamic_forcings_input.tolist() == [3]
     assert all(f in anemoi_dynamic_forcings() for f in m.dynamic_forcings)
+    # diagnostic variables the dataset holds (tp), and every model output (10u, 2t, tp)
+    assert m.diagnostic_dataset.tolist() == [1]
+    assert m.diagnostic_input.tolist() == [5]
+    assert m.outputs_model.tolist() == [0, 1, 2]
+    assert m.outputs_input.tolist() == [0, 1, 5]
 
 
 def test_variable_mapping_missing_variable(indices):
@@ -107,6 +112,44 @@ def test_variable_mapping_missing_variable(indices):
             model_index,
             "data",
         )
+
+
+def test_variable_mapping_static_forcings_not_required(indices):
+    """A model that takes its static forcings from a static forcings dataset needs only its
+    prognostic variables in the source; a state cannot then be built with the static forcings
+    from the source."""
+    data_index, model_index = indices
+    source_variables = [v for v in DATASET_VARIABLES if v not in ("z", "lsm")]
+    with pytest.raises(ValueError, match=r"\['lsm', 'z'\]"):
+        VariableMapping.build([], source_variables, data_index, model_index, "data")
+    m = VariableMapping.build(
+        [],
+        source_variables,
+        data_index,
+        model_index,
+        "data",
+        require_static_forcings=False,
+    )
+    assert m.static_forcings == ["cos_latitude", "lsm", "z"]
+    assert m.static_forcings_input.tolist() == [2]
+    with pytest.raises(ValueError, match=r"\['10u'\]"):
+        VariableMapping.build(
+            [],
+            [v for v in source_variables if v != "10u"],
+            data_index,
+            model_index,
+            "data",
+            require_static_forcings=False,
+        )
+
+    builder = InputBuilder(m, data_index, model_index, np.zeros(3), np.zeros(3))
+    source = torch.zeros((1, 1, 1, 3, len(source_variables)))
+    times = [np.datetime64("2022-06-21T06")]
+    with pytest.raises(ValueError, match="does not hold all static forcings"):
+        builder.build_state(source, times)
+    builder.static_forcings = {"z": 1.0, "lsm": 1.0, "cos_latitude": 1.0}
+    state = builder.build_state(source, times, static_forcings_from_source=False)
+    assert torch.all(state[..., NAMES.index("z")] == 1.0)
 
 
 def test_insert_forcings():
@@ -273,6 +316,51 @@ def test_roll_and_advance(input_builder):
     out = input_builder.output(y_pred)
     assert out.shape == (1, points, 2)
     assert torch.equal(out[0, 0], torch.tensor([6.0, 7.0]))
+
+
+def test_full_state_and_advance(input_builder):
+    """The full state (data order, physical units) holds the diagnostics of the source and is
+    advanced with every model output, the static forcings of the previous step and the dynamic
+    forcings at the new time."""
+    points = 3
+    source = torch.zeros((1, 2, 1, points, len(DATASET_VARIABLES)))
+    for i in range(len(DATASET_VARIABLES)):
+        source[..., i] = 10 * i + torch.arange(points)
+    source[:, 1] += 100
+    times = [np.datetime64("2022-06-21T06"), np.datetime64("2022-06-21T12")]
+    state = input_builder.build_state(source, times)
+
+    full = input_builder.full_state(state, source)
+    tp = NAMES.index("tp")
+    assert torch.equal(full[..., tp], source[..., DATASET_VARIABLES.index("tp")])
+    assert torch.all(torch.isnan(state[..., tp]))  # the state is left as it is
+    others = [i for i in range(len(NAMES)) if i != tp]
+    assert torch.equal(full[..., others], state[..., others])
+
+    # model output: 10u, 2t, tp
+    y = torch.tensor([[[[5.0, 6.0, 7.0]] * points]])
+    time = np.datetime64("2022-06-21T18")
+    advanced = input_builder.advance_full_state(full.clone(), y, time)
+    assert torch.equal(advanced[:, 0], full[:, 1])
+    last = advanced[0, -1, 0]
+    assert torch.all(last[:, NAMES.index("10u")] == 5.0)
+    assert torch.all(last[:, NAMES.index("2t")] == 6.0)
+    assert torch.all(last[:, tp] == 7.0)
+    for name in ("z", "lsm", "cos_latitude"):
+        assert torch.equal(
+            last[:, NAMES.index(name)], full[0, -1, 0, :, NAMES.index(name)]
+        )
+    insolation = torch.as_tensor(
+        input_builder.dynamic_forcings(time)["insolation"], dtype=last.dtype
+    )
+    assert torch.allclose(last[:, NAMES.index("insolation")], insolation)
+    assert not torch.equal(
+        last[:, NAMES.index("insolation")], full[0, -1, 0, :, NAMES.index("insolation")]
+    )
+
+    # a model output with an output-time dimension gives the same
+    advanced5 = input_builder.advance_full_state(full.clone(), y.unsqueeze(1), time)
+    assert torch.equal(advanced5, advanced)
 
 
 class _Dataset:

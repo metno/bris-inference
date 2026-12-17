@@ -7,6 +7,7 @@ from ..data.datamodule import DataModule
 from .basepredictor import BasePredictor, ForecastOutputs
 from .model_utils import (
     check_interpolator_geometry,
+    check_interpolator_inputs,
     check_predictor_checkpoints,
     get_interpolator_boundary_times,
     get_interpolator_interp_times,
@@ -21,7 +22,13 @@ class Interpolator(BasePredictor):
 
     The forecaster is rolled out as in BrisPredictor; after each of the first
     ``interpolation_length`` forecaster steps the interpolator fills in the lead times between
-    the boundary states (the last forecaster states, in physical units). An interpolator that
+    the boundary states: the last two full states of the forecaster in physical units, i.e. its
+    prognostic variables, forcings and diagnostic variables (InputBuilder.full_state). At the
+    start of the forecast that is the dataset state, after that the forecaster's output. So the
+    interpolator can take as input any variable the forecaster predicts, also one that is only a
+    diagnostic of the forecaster (then the dataset must hold it for the start of the forecast,
+    see model_utils.check_interpolator_inputs), and its static forcings need not be variables
+    of the forecaster (they come from static_forcings_dataset). An interpolator that
     also outputs the right boundary provides that lead time instead of the forecaster, unless
     the model option ``reforecast_last`` is False; its output at the left boundary is never
     written (that state is already provided, by the initial state or the previous interval).
@@ -35,6 +42,8 @@ class Interpolator(BasePredictor):
     -------
 
     __init__
+
+    add_datasets: Set up the input builders of both models.
 
     update_static_forcings: Set the static forcings of both models for a forecast.
 
@@ -110,22 +119,11 @@ class Interpolator(BasePredictor):
         self.interpolation_length = checkpoints_config["interpolator"]["leadtimes"]
 
         data_reader = datamodule.data_readers[self.ds_name_fc]
-        self.forecaster_builder = self.forecaster.add_dataset(
-            self.ds_name_fc,
-            output_variables=required_variables[self.ds_name_fc],
-            dataset_variables=data_reader.variables,
-            latitudes=data_reader.latitudes,
-            longitudes=data_reader.longitudes,
-        )
-        # The interpolator input is assembled from the forecaster's model input (physical units)
-        self.interpolator_builder = self.interpolator.add_dataset(
-            self.ds_name_interp,
-            output_variables=required_variables[self.ds_name_interp],
-            dataset_variables=list(
-                self.forecaster.model_index[self.ds_name_fc].input.name_to_index.keys()
-            ),
-            latitudes=data_reader.latitudes,
-            longitudes=data_reader.longitudes,
+        self.add_datasets(
+            required_variables,
+            data_reader.variables,
+            data_reader.latitudes,
+            data_reader.longitudes,
         )
 
         # The interpolator's static forcings come from the time step valid at the start of each
@@ -148,6 +146,63 @@ class Interpolator(BasePredictor):
             self.interpolator.output_steps,
             reforecast_last,
         )
+
+    def add_datasets(
+        self,
+        required_variables: dict,
+        dataset_variables: list,
+        latitudes: np.ndarray,
+        longitudes: np.ndarray,
+    ) -> None:
+        """
+        Set up the input builders: the forecaster's input is built from the dataset, the
+        interpolator's from the forecaster's full states (data order, physical units; see
+        forecast). The interpolator's static forcings come from static_forcings_dataset, so
+        they need not be variables of the forecaster.
+
+        Args:
+            required_variables: Variables the outputs require, per dataset.
+            dataset_variables: Variables of the dataset the forecasts start from.
+            latitudes, longitudes: Grid coordinates of the dataset.
+        """
+        self.forecaster_builder = self.forecaster.add_dataset(
+            self.ds_name_fc,
+            output_variables=required_variables[self.ds_name_fc],
+            dataset_variables=dataset_variables,
+            latitudes=latitudes,
+            longitudes=longitudes,
+        )
+        check_interpolator_inputs(
+            self.interpolator.model_index[self.ds_name_interp],
+            self.forecaster.model_index[self.ds_name_fc],
+            dataset_variables,
+        )
+        self.interpolator_builder = self.interpolator.add_dataset(
+            self.ds_name_interp,
+            output_variables=required_variables[self.ds_name_interp],
+            dataset_variables=self.forecaster_builder.mapping.all,
+            latitudes=latitudes,
+            longitudes=longitudes,
+            require_static_forcings=False,
+        )
+
+    @staticmethod
+    def initial_boundaries(state: torch.Tensor, n_boundary: int) -> torch.Tensor:
+        """
+        The boundary states at the start of a forecast: the full forecaster state, with NaN
+        time steps in front if the forecaster has fewer input steps than the interpolator has
+        boundaries (the earlier steps are dropped as the forecast advances).
+
+        Args:
+            state: Full forecaster state (InputBuilder.full_state), shape (batch, time,
+                ensemble, points, variables).
+            n_boundary: Number of boundary states of the interpolator.
+        """
+        missing = n_boundary - state.shape[1]
+        if missing <= 0:
+            return state
+        pad = state.new_full((state.shape[0], missing, *state.shape[2:]), float("nan"))
+        return torch.cat([pad, state], dim=1)
 
     def update_static_forcings(
         self, time: np.datetime64, state_normalized: torch.Tensor
@@ -186,8 +241,11 @@ class Interpolator(BasePredictor):
         state = builder.build_state(batch, self.forecaster.input_times(time))
         initial = builder.initial_output(state, -1)
 
-        # Forecaster states in physical units: the boundary values of the interpolator
-        x_physical = builder.to_model_order(state)
+        # Full forecaster states in physical units (all variables, also the diagnostic ones
+        # the dataset holds): the boundary states of the interpolator
+        boundaries = self.initial_boundaries(
+            builder.full_state(state, batch), n_boundary
+        )
 
         state = self.forecaster.pre_process(
             state, ds, in_place=True, times=self.forecaster.input_times(time)
@@ -208,7 +266,9 @@ class Interpolator(BasePredictor):
 
                 next_time = time + self.forecaster.timestep
                 x = builder.advance(x, y_pred, next_time)
-                x_physical = builder.roll(x_physical, y_physical)
+                boundaries = builder.advance_full_state(
+                    boundaries, y_physical, next_time
+                )
 
                 interpolated = forecast_step < self.interpolation_length
                 if interpolated:
@@ -217,7 +277,7 @@ class Interpolator(BasePredictor):
                     # forecaster provides it
                     for output_time, output in self.interpolator.predict_from_states(
                         self.ds_name_interp,
-                        x_physical[:, -n_boundary:],
+                        boundaries[:, -n_boundary:],
                         time,
                         model_comm_group=self.model_comm_group,
                     ):

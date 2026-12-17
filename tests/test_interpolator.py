@@ -27,21 +27,25 @@ H = np.timedelta64(1, "h")
 
 
 def _fake_forecaster(runner):
-    """2t of the output is 100 + the forecast step the model was called with."""
+    """2t of the output is 100 + the forecast step the model was called with, tp (a
+    diagnostic) 200 + the forecast step."""
 
     def forward(x, model_comm_group=None, fcstep=None, **kwargs):
-        n_out = len(runner.model_index["data"].output.name_to_index)
-        y = torch.zeros(x["data"].shape[0], x["data"].shape[2], POINTS, n_out)
-        y[..., 1] = 100 + fcstep
+        out = runner.model_index["data"].output.name_to_index
+        y = torch.zeros(x["data"].shape[0], x["data"].shape[2], POINTS, len(out))
+        y[..., out["2t"]] = 100 + fcstep
+        y[..., out["tp"]] = 200 + fcstep
         return {"data": y}
 
     return forward
 
 
-def _fake_interpolator(runner):
-    """2t of output step k is 1000 + k, counted from 1."""
+def _fake_interpolator(runner, inputs=None):
+    """2t of output step k is 1000 + k, counted from 1. Appends each model input to ``inputs``."""
 
     def forward(x, model_comm_group=None, fcstep=None, **kwargs):
+        if inputs is not None:
+            inputs.append(x["data"].clone())
         n_out = len(runner.model_index["data"].output.name_to_index)
         y = torch.zeros(
             x["data"].shape[0],
@@ -62,8 +66,17 @@ def make_interpolator(
     forecast_length=4,
     interpolation_length=2,
     reforecast_last=None,
+    forecaster_multistep=2,
+    interpolator_variables=(NAMES, FORCING, DIAGNOSTIC),
+    dataset_variables=DATASET_VARIABLES,
+    static_forcings_variables=("lsm", "z", "cos_latitude"),
 ):
-    """An Interpolator with fake 6 h forecaster and 1 h interpolator, built without checkpoints."""
+    """An Interpolator with fake 6 h forecaster and 1 h interpolator, built without checkpoints.
+
+    interpolator_variables: (names, forcing, diagnostic) of the interpolator; the forecaster has
+    NAMES, FORCING, DIAGNOSTIC. The interpolator's model inputs are kept in
+    ``predictor.interpolator_inputs``, one tensor per call.
+    """
     predictor = Interpolator.__new__(Interpolator)
     pl.LightningModule.__init__(predictor)
     predictor.num_members_in_parallel = 1
@@ -75,34 +88,29 @@ def make_interpolator(
     predictor.member_id = 0
 
     predictor.forecaster = ModelRunner(
-        _Checkpoint(NAMES, FORCING, DIAGNOSTIC, multistep=2), timestep=6 * H
+        _Checkpoint(NAMES, FORCING, DIAGNOSTIC, multistep=forecaster_multistep),
+        timestep=6 * H,
     )
     predictor.interpolator = ModelRunner(
-        _Checkpoint(NAMES, FORCING, DIAGNOSTIC),
+        _Checkpoint(*interpolator_variables),
         timestep=H,
         input_steps=[0, 6],
         output_steps=interp_output_steps,
     )
+    predictor.interpolator_inputs = []
     predictor.forecaster.model.forward = _fake_forecaster(predictor.forecaster)
-    predictor.interpolator.model.forward = _fake_interpolator(predictor.interpolator)
+    predictor.interpolator.model.forward = _fake_interpolator(
+        predictor.interpolator, predictor.interpolator_inputs
+    )
     predictor.ds_name_fc = predictor.ds_name_interp = "data"
     predictor.forecast_length = forecast_length
     predictor.interpolation_length = interpolation_length
 
     lats = np.full(POINTS, 60.0)
     lons = np.full(POINTS, 10.0)
-    predictor.forecaster_builder = predictor.forecaster.add_dataset(
-        "data", ["2t"], DATASET_VARIABLES, lats, lons
-    )
-    predictor.interpolator_builder = predictor.interpolator.add_dataset(
-        "data",
-        ["2t"],
-        list(predictor.forecaster.model_index["data"].input.name_to_index.keys()),
-        lats,
-        lons,
-    )
+    predictor.add_datasets({"data": ["2t"]}, list(dataset_variables), lats, lons)
     predictor.forcing_dataset_interp = _Dataset(
-        [T0 - np.timedelta64(1, "D")], ["lsm", "z", "cos_latitude"], POINTS
+        [T0 - np.timedelta64(1, "D")], list(static_forcings_variables), POINTS
     )
     predictor.reforecast_last = resolve_reforecast_last(
         [0, 6], interp_output_steps, reforecast_last
@@ -110,9 +118,12 @@ def make_interpolator(
     return predictor
 
 
-def run(predictor):
-    batch = {"data": torch.ones((1, 2, 1, POINTS, len(DATASET_VARIABLES)))}
-    out = predictor.predict_step((batch, [str(T0)]), 0)
+def run(predictor, batch=None):
+    """Runs a forecast from a batch of ones (default); returns lead times (h) and 2t."""
+    if batch is None:
+        multistep = predictor.forecaster.multistep
+        batch = torch.ones((1, multistep, 1, POINTS, len(DATASET_VARIABLES)))
+    out = predictor.predict_step(({"data": batch}, [str(T0)]), 0)
     times = [(t - T0) / H for t in out["times"]]
     values = out["pred"]["data"][0, :, 0, 0]
     return times, values
@@ -233,3 +244,86 @@ def test_resolve_reforecast_last():
     assert resolve_reforecast_last([0, 6], [1, 2, 3, 4, 5, 6], True) is True
     with pytest.raises(ValueError, match="reforecast_last=True"):
         resolve_reforecast_last([0, 6], [1, 2, 3, 4, 5], True)
+
+
+# The interpolator's inputs come from full forecaster states: the variables of these
+# interpolators that the forecaster (NAMES, FORCING, DIAGNOSTIC) lacks or treats differently
+INTERP_WITH_TP_INPUT = (NAMES, FORCING, [])  # tp is a forecaster diagnostic
+INTERP_WITH_SDOR = (
+    NAMES + ["sdor"],
+    FORCING + ["sdor"],
+    DIAGNOSTIC,
+)  # extra static forcing
+
+
+def boundary_inputs(predictor, name):
+    """Per interpolator call, the value of input variable ``name`` at both boundaries."""
+    index = predictor.interpolator.model_index["data"].input.name_to_index[name]
+    return [x[0, :, 0, 0, index].tolist() for x in predictor.interpolator_inputs]
+
+
+@pytest.mark.parametrize("multistep", [1, 2, 3])
+def test_boundaries_are_forecaster_states(multistep):
+    """The boundaries are the dataset state at the start and the forecaster's output after
+    that, for forecasters with fewer, as many and more input steps than the interpolator has
+    boundaries; the outputs are the same."""
+    predictor = make_interpolator([1, 2, 3, 4, 5], forecaster_multistep=multistep)
+    times, values = run(predictor)
+    assert times == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 18]
+    assert list(values[1:6]) == [1001, 1002, 1003, 1004, 1005]
+    assert values[6] == 100 and values[12] == 101 and values[13] == 102
+    # 2t at the boundaries: the dataset at the start, then the forecaster (100 + step)
+    assert boundary_inputs(predictor, "2t") == [[1.0, 100.0], [100.0, 101.0]]
+
+
+def test_interpolator_input_from_forecaster_diagnostic():
+    """A diagnostic variable of the forecaster (tp) that the interpolator takes as input comes
+    from the dataset at the start and from the forecaster's output after that."""
+    predictor = make_interpolator(
+        [1, 2, 3, 4, 5], interpolator_variables=INTERP_WITH_TP_INPUT
+    )
+    batch = torch.ones((1, 2, 1, POINTS, len(DATASET_VARIABLES)))
+    batch[..., DATASET_VARIABLES.index("tp")] = 7.0
+    times, values = run(predictor, batch)
+    assert len(predictor.interpolator_inputs) == 2
+    assert boundary_inputs(predictor, "tp") == [[7.0, 200.0], [200.0, 201.0]]
+    assert boundary_inputs(predictor, "2t") == [[1.0, 100.0], [100.0, 101.0]]
+    # the lead time 0 output keeps the forecaster's convention: only the model inputs of the
+    # dataset state, so a diagnostic required there is NaN
+    assert values[0] == 1
+
+
+def test_interpolator_input_missing_from_the_forecaster():
+    # a forecaster diagnostic the dataset does not hold for the start of the forecast
+    with pytest.raises(
+        ValueError, match=r"\['tp'\].*diagnostic variables of the forecaster"
+    ):
+        make_interpolator(
+            [1, 2, 3, 4, 5],
+            interpolator_variables=INTERP_WITH_TP_INPUT,
+            dataset_variables=[v for v in DATASET_VARIABLES if v != "tp"],
+        )
+    # a variable the forecaster does not have at all, even if the dataset holds it
+    with pytest.raises(
+        ValueError, match=r"\['extra'\].*neither predicts them nor takes"
+    ):
+        make_interpolator(
+            [1, 2, 3, 4, 5],
+            interpolator_variables=(NAMES + ["extra"], FORCING, DIAGNOSTIC),
+        )
+
+
+def test_interpolator_static_forcing_not_in_forecaster():
+    """A static forcing of the interpolator that neither the forecaster nor the dataset has
+    comes from the static forcings dataset."""
+    with pytest.raises(ValueError, match="Missing the following static forcings"):
+        run(make_interpolator([1, 2, 3, 4, 5], interpolator_variables=INTERP_WITH_SDOR))
+    predictor = make_interpolator(
+        [1, 2, 3, 4, 5],
+        interpolator_variables=INTERP_WITH_SDOR,
+        static_forcings_variables=("lsm", "z", "cos_latitude", "sdor"),
+    )
+    times, values = run(predictor)
+    assert list(values[1:6]) == [1001, 1002, 1003, 1004, 1005]
+    # _Dataset: variable i of time step 0 is 10 i + point index
+    assert boundary_inputs(predictor, "sdor") == [[30.0, 30.0], [30.0, 30.0]]

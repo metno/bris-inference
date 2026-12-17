@@ -69,20 +69,27 @@ class VariableMapping:
     """How the variables of a dataset (or any ordered variable list) map onto a model.
 
     Built by :meth:`VariableMapping.build`. ``dataset_variables`` is the variable order of the
-    source the model input is assembled from: a data reader for a forecaster, the forecaster's
-    model input for an interpolator, or the static forcings dataset of an interpolator.
+    source the model input is assembled from: a data reader for a forecaster or an interpolator
+    run from the dataset, or the forecaster's full state (``all`` of the forecaster's mapping)
+    for an interpolator run between forecaster states.
 
     Attributes:
-        all: Model input variables in data-index order (the variable order of a pre-processed
-            state before selecting ``data_index.input.full``).
+        all: All variables of the model in data-index order (the variable order of a state in
+            data order: the model inputs, i.e. prognostic variables and forcings, and the
+            diagnostic variables; ``data_index.input.full`` selects the inputs).
         dynamic_forcings: Model forcings computed on the fly (see bris.forcings).
         static_forcings: The other model forcings, taken from a state or a dataset.
         variables_input: Data-index positions of the required output variables (lead time 0).
         variables_output: Model-output positions of the required output variables.
         prognostic_dataset / prognostic_input: Positions of the prognostic variables in the
             dataset order and in ``all``.
-        static_forcings_dataset / static_forcings_input: The same for the static forcings.
+        static_forcings_dataset / static_forcings_input: The same for the static forcings
+            (those the dataset holds, see ``build``'s ``require_static_forcings``).
         dynamic_forcings_input: Positions of the dynamic forcings in ``all``.
+        diagnostic_dataset / diagnostic_input: Positions of the diagnostic variables (outputs
+            that are not inputs) that the dataset holds, in the dataset order and in ``all``.
+        outputs_model / outputs_input: Positions of every model output variable (prognostic
+            and diagnostic) in the model output and in ``all``.
     """
 
     all: list[str]
@@ -95,6 +102,10 @@ class VariableMapping:
     prognostic_input: torch.Tensor
     static_forcings_input: torch.Tensor
     dynamic_forcings_input: torch.Tensor
+    diagnostic_dataset: torch.Tensor
+    diagnostic_input: torch.Tensor
+    outputs_model: torch.Tensor
+    outputs_input: torch.Tensor
 
     @classmethod
     def build(
@@ -104,6 +115,7 @@ class VariableMapping:
         internal_data: DataIndex,
         internal_model: ModelIndex,
         decoder_name: str,
+        require_static_forcings: bool = True,
     ) -> "VariableMapping":
         """
         Args:
@@ -112,6 +124,9 @@ class VariableMapping:
             internal_data (DataIndex): Data index object, from checkpoint.data_indices
             internal_model (ModelIndex): Model index object, from checkpoint.data_indices.model
             decoder_name (str): Name of the dataset, for error messages.
+            require_static_forcings (bool): Whether the static forcings must be in
+                ``dataset_variables``; False for a model that takes them from a static forcings
+                dataset instead of the source (see InputBuilder.set_static_forcings_from_dataset).
         """
         variables_input = [
             internal_data.input.name_to_index[name] for name in output_variables
@@ -127,11 +142,7 @@ class VariableMapping:
             )
         ]
 
-        prognostic = [
-            name
-            for name, index in internal_model.input.name_to_index.items()
-            if index in internal_model.input.prognostic
-        ]
+        prognostic = prognostic_inputs(internal_model)
         forcings = [
             name
             for name, index in internal_model.input.name_to_index.items()
@@ -140,10 +151,17 @@ class VariableMapping:
         dynamic = anemoi_dynamic_forcings()
         dynamic_forcings = [f for f in dynamic if f in forcings]
         static_forcings = [f for f in forcings if f not in dynamic]
-
-        missing = [
-            var for var in prognostic + static_forcings if var not in dataset_variables
+        diagnostic = [
+            var
+            for var in all_variables
+            if var not in internal_model.input.name_to_index
         ]
+        outputs = sorted(
+            internal_model.output.name_to_index.items(), key=lambda x: x[1]
+        )
+
+        required = prognostic + (static_forcings if require_static_forcings else [])
+        missing = [var for var in required if var not in dataset_variables]
         if len(missing) > 0:
             raise ValueError(
                 f"Missing the following required variables in dataset {decoder_name}: {missing}"
@@ -172,6 +190,67 @@ class VariableMapping:
             prognostic_input=input_positions(prognostic),
             static_forcings_input=input_positions(static_forcings),
             dynamic_forcings_input=input_positions(dynamic_forcings),
+            diagnostic_dataset=dataset_positions(diagnostic),
+            diagnostic_input=input_positions(diagnostic),
+            outputs_model=torch.tensor(
+                [index for _, index in outputs], dtype=torch.int64
+            ),
+            outputs_input=torch.tensor(
+                [all_variables.index(name) for name, _ in outputs], dtype=torch.int64
+            ),
+        )
+
+
+def prognostic_inputs(internal_model: ModelIndex) -> list[str]:
+    """Names of a model's prognostic input variables, in model-input order."""
+    return [
+        name
+        for name, index in internal_model.input.name_to_index.items()
+        if index in internal_model.input.prognostic
+    ]
+
+
+def check_interpolator_inputs(
+    interpolator_model: ModelIndex,
+    forecaster_model: ModelIndex,
+    dataset_variables: list,
+) -> None:
+    """
+    Check that the forecaster's states provide every variable an interpolator run between them
+    reads from its boundary states (its prognostic variables; the interpolator computes its
+    dynamic forcings and takes its static forcings from a dataset).
+
+    The boundary states are full states of the forecaster (see InputBuilder.full_state): at
+    the start of the forecast the dataset state, after that the forecaster's output (prognostic
+    and diagnostic variables) with its forcings. A variable the interpolator reads must therefore
+    be a variable of the forecaster, and if it is one of the forecaster's diagnostic variables,
+    which are not inputs of the forecaster, the dataset must hold it as well for the start of the
+    forecast.
+
+    Args:
+        interpolator_model (ModelIndex): Model index of the interpolator for the dataset.
+        forecaster_model (ModelIndex): Model index of the forecaster for the dataset.
+        dataset_variables (list): Variables of the dataset the forecast starts from.
+    """
+    needed = prognostic_inputs(interpolator_model)
+    inputs = forecaster_model.input.name_to_index
+    outputs = forecaster_model.output.name_to_index
+    not_provided = [v for v in needed if v not in inputs and v not in outputs]
+    if not_provided:
+        raise ValueError(
+            f"The interpolator takes {not_provided} as input, but the forecaster neither "
+            "predicts them nor takes them as input, so the forecast states cannot provide them"
+        )
+    not_at_start = [
+        v
+        for v in needed
+        if v in outputs and v not in inputs and v not in dataset_variables
+    ]
+    if not_at_start:
+        raise ValueError(
+            f"The interpolator takes {not_at_start} as input. They are diagnostic variables "
+            "of the forecaster: after the start of the forecast they come from the "
+            "forecaster's output, at the start from the dataset, which does not hold them"
         )
 
 
